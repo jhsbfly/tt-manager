@@ -1,3 +1,5 @@
+// Part 1. 임포트 및 Firebase 초기 설정 - 주요 내용: React Native / Expo 핵심 모듈 임포트, 최고 관리자 이메일(SUPER_ADMIN_EMAIL) 상수, 최고 관리자 로그인 세션을 유지한 채 새 운영자 계정을 생성하기 위한 보조 Firebase 인스턴스(secondaryAuth).
+
 import React, { useState, useEffect, useMemo, useCallback, useRef, createContext, useContext } from 'react';
 import {
   StyleSheet,
@@ -46,6 +48,12 @@ const secondaryApp =
   getApps().find((a) => a.name === 'SecondaryAdminCreator') ||
   initializeApp(auth.app.options, 'SecondaryAdminCreator');
 const secondaryAuth = getAuth(secondaryApp);
+
+// Part 1. 임포트 및 Firebase 초기 설정 끝부분
+
+
+// Part 2. 공통 유틸리티 및 순위·대진 알고리즘
+// 주요 내용: 선수 정렬 및 이름 정규화(sortPlayers, normalizeName, extractNumber)  선수별 고유 색상 해시(PLAYER_COLORS, getColorForPlayer)  리그전 승패·득점·득실차·승자승·수동 동률 순위 계산 엔진(calculateStandingsData) 표준 토너먼트 시드 배치 순서 생성기(getStandardBracketOrder)
 
 const DEFAULT_CLUB_KEY = '__DEFAULT_CLUB__';
 
@@ -211,14 +219,23 @@ function getStandardBracketOrder(size) {
   return order;
 }
 
+// Part 2. 공통 유틸리티 및 순위·대진 알고리즘 끝까지
+
+
+// Part 3. 다국어(한/영) 사전 및 전역 Context
+// 주요 내용: 한국어(ko) 및 영어(en) UI 텍스트 사전과 앱 전역 상태 공유용 Context 객체(TranslationContext, AuthContext, TournamentContext).
+
+
 const translations = {
   ko: {
     appName: '탁구 대회 실시간 매니저',
     langSwitch: 'English',
     playerDbBtn: '👥 선수 관리 DB (전체 공용)',
     leagueBtn: '🔄 리그전 (조별 예선)',
+    leagueScoreBtn: '🔄 리그전 (점수 입력·수정)',
     leagueSpectateBtn: '🔄 리그전 현황판 (실시간 관전)',
     tournamentBtn: '🏆 토너먼트 (본선 대진)',
+    tournamentScoreBtn: '🏆 토너먼트 (승자 입력·수정)',
     tournamentSpectateBtn: '🏆 토너먼트 대진표 (실시간 관전)',
     manualBtn: '📖 앱 사용 설명서',
     backToMain: '← 메인',
@@ -242,7 +259,17 @@ const translations = {
     importConfirm: '{count}명의 선수를 추가하시겠습니까?',
     cancel: '취소',
     apply: '적용',
+    edit: '수정',
     delete: '삭제',
+    editPlayerTitle: '선수 정보 수정',
+    playerDivisionLabel: '부수 (숫자 입력, 미입력 시 생략)',
+    playerDivisionPlaceholder: '예: 1',
+    playerNameLabel: '선수 이름',
+    playerNameOnlyPlaceholder: '예: 홍길동',
+    playerClubLabel: '소속 클럽 (직접 입력 또는 아래에서 선택)',
+    playerClubPlaceholder: '클럽명 입력 (비워두면 기본클럽)',
+    previewDisplayName: '최종 저장 표기: [{club}] {name}',
+    saveChanges: '수정 저장',
     exportSelectTitle: '내보낼 대상 선택',
     exportAllPlayers: '전체 선수 내보내기',
     pasteListTitle: '선수 명단 붙여넣기',
@@ -360,6 +387,7 @@ const translations = {
     finalWinner: '최종 승자: _________________',
     gameNum: '{num}세트',
     spectatorBanner: '👀 실시간 관전 모드 (새로고침 없이 자동 갱신)',
+    scorerBanner: '📝 진행자 모드 (실시간 점수 입력·수정 전용)',
     adminBanner: '👨‍💻 운영자 모드 (실시간 공동 편집 중)',
     superAdminBanner: '👑 최고 관리자 모드 (실시간 공동 편집 중)',
     waitingLeagueStart: '⏳ 아직 [{groupName}]의 리그전 대진표가 생성되지 않았습니다.\n운영자가 대진표를 생성하면 실시간으로 표시됩니다.',
@@ -389,9 +417,11 @@ const translations = {
     manualS3B4Desc: '승자를 터치하면 다음 라운드로 자동 진출하며, 잘못 누른 경우 다시 터치해 수정할 수 있습니다.',
     manualSec4Title: '👑 최고 관리자 및 권한 체계 안내',
     manualS4B1Title: '최고 관리자 (Super Admin):',
-    manualS4B1Desc: '새로운 대회를 생성·삭제할 수 있으며, [운영자 권한 관리] 메뉴에서 운영자 계정을 발급하거나 일반 가입자에게 운영자 권한을 부여/회수할 수 있습니다.',
+    manualS4B1Desc: '새로운 대회를 생성·삭제할 수 있으며, [운영자 권한 관리] 메뉴에서 운영자·진행자 계정을 발급하거나 일반 가입자에게 권한을 부여/회수할 수 있습니다.',
     manualS4B2Title: '운영자 (Admin):',
     manualS4B2Desc: '선수 등록, 조 편성, 점수 입력, 대진표 생성 등 모든 경기 운영 기능을 실시간으로 수행합니다.',
+    manualS4ScorerTitle: '진행자 (Scorer):',
+    manualS4ScorerDesc: '선수 관리 DB나 대진표 생성·설정 화면은 열람할 수 없으며, 이미 생성된 리그전 및 토너먼트 경기의 점수·승자 입력 및 수정만 수행합니다.',
     manualS4B3Title: '일반 관전자 (Guest):',
     manualS4B3Desc: '점수 수정이나 설정 변경 권한 없이 진행 상황만 안전하게 실시간 열람합니다.'
   },
@@ -400,8 +430,10 @@ const translations = {
     langSwitch: '한국어',
     playerDbBtn: '👥 Shared Player Database',
     leagueBtn: '🔄 League (Group Stage)',
+    leagueScoreBtn: '🔄 League (Score Entry)',
     leagueSpectateBtn: '🔄 League Standings (Live View)',
     tournamentBtn: '🏆 Tournament (Knockout)',
+    tournamentScoreBtn: '🏆 Tournament (Score Entry)',
     tournamentSpectateBtn: '🏆 Tournament Bracket (Live View)',
     manualBtn: '📖 User Manual',
     backToMain: '← Home',
@@ -425,7 +457,17 @@ const translations = {
     importConfirm: 'Add {count} players?',
     cancel: 'Cancel',
     apply: 'Apply',
+    edit: 'Edit',
     delete: 'Delete',
+    editPlayerTitle: 'Edit Player Info',
+    playerDivisionLabel: 'Division / Class (number, optional)',
+    playerDivisionPlaceholder: 'e.g. 1',
+    playerNameLabel: 'Player Name',
+    playerNameOnlyPlaceholder: 'e.g. John',
+    playerClubLabel: 'Club (type or select below)',
+    playerClubPlaceholder: 'Club name (leave blank for General)',
+    previewDisplayName: 'Preview: [{club}] {name}',
+    saveChanges: 'Save',
     exportSelectTitle: 'Select Export Target',
     exportAllPlayers: 'Export All Players',
     pasteListTitle: 'Paste Player List',
@@ -543,6 +585,7 @@ const translations = {
     finalWinner: 'Final Winner: _________________',
     gameNum: 'Game {num}',
     spectatorBanner: '👀 Live Spectator Mode (Auto-updating)',
+    scorerBanner: '📝 Scorer Mode (Live Score Entry Only)',
     adminBanner: '👨‍💻 Operator Mode (Live Collaborative Editing)',
     superAdminBanner: '👑 Super Admin Mode (Live Collaborative Editing)',
     waitingLeagueStart: '⏳ League matches for [{groupName}] have not been generated yet.\nIt will appear automatically once an operator starts it.',
@@ -572,9 +615,11 @@ const translations = {
     manualS3B4Desc: 'Tap winner to advance or modify results anytime.',
     manualSec4Title: '👑 Role & Permission System',
     manualS4B1Title: 'Super Admin:',
-    manualS4B1Desc: 'Can create/delete tournaments and create or manage operator permissions.',
+    manualS4B1Desc: 'Can create/delete tournaments and create or manage operator/scorer permissions.',
     manualS4B2Title: 'Operator (Admin):',
     manualS4B2Desc: 'Full editing access to players, groups, scores, and brackets in real time.',
+    manualS4ScorerTitle: 'Scorer:',
+    manualS4ScorerDesc: 'Cannot view Player DB or bracket setup screens; can only enter and modify match scores and winners.',
     manualS4B3Title: 'Spectator (Guest):',
     manualS4B3Desc: 'Read-only live access to boards and brackets without editing risk.'
   }
@@ -583,6 +628,14 @@ const translations = {
 const TranslationContext = createContext();
 const AuthContext = createContext();
 const TournamentContext = createContext();
+
+// Part 3. 다국어(한/영) 사전 및 전역 Context 끝까지
+
+
+
+// Part 4. 루트 App 컴포넌트 — 인증·DB 실시간 동기화 및 로그인/가입 모달
+// 주요 내용: 웹 브라우저 스크롤 및 인쇄(@media print) CSS 주입  Firebase Auth 상태 및 userRoles, global/playerDB, 선택된 tournaments/{id} 실시간 구독(onSnapshot)  운영자 로그인 모달(isLoginModal) 및 신규 운영자 계정 신청 화면(isSignupScreen)
+
 
 function createDefaultLeagueSessions() {
   return [{ id: 'g1', name: '1조', players: [], matches: [], tieBreakers: {} }];
@@ -645,7 +698,7 @@ export default function App() {
   const [locale, setLocale] = useState('ko');
   const [user, setUser] = useState(null);
   const [userName, setUserName] = useState('');
-  const [role, setRole] = useState('guest'); // 'guest' | 'admin' | 'superadmin'
+  const [role, setRole] = useState('guest'); // 'guest' | 'scorer' | 'admin' | 'superadmin'
   const [activeTourneyId, setActiveTourneyId] = useState(null);
   const [showGlobalManual, setShowGlobalManual] = useState(false);
   const [showGlobalPlayerDb, setShowGlobalPlayerDb] = useState(false);
@@ -677,6 +730,8 @@ export default function App() {
   const [signupError, setSignupError] = useState('');
 
   const isAdmin = role === 'admin' || role === 'superadmin';
+  const isScorer = role === 'scorer';
+  const canScore = isAdmin || isScorer;
 
   const t = useCallback(
     (key, params = {}) => {
@@ -767,6 +822,7 @@ export default function App() {
             setUserName(data.name || currentUser.displayName || '');
             if (data.role === 'superadmin') setRole('superadmin');
             else if (data.role === 'admin') setRole('admin');
+            else if (data.role === 'scorer') setRole('scorer');
             else setRole('guest');
           } else {
             setRole('guest');
@@ -891,7 +947,7 @@ export default function App() {
     return () => unsub();
   }, [activeTourneyId, t, globalDbExists, isAdmin]);
 
-  // 5. 전체 공용 선수 DB 업데이트 헬퍼 (운영자/최고관리자 전용)
+  // 5. 전체 공용 선수 DB 업데이트 헬퍼 (운영자/최고관리자 전용 - 진행자 불가)
   const updateGlobalPlayers = useCallback(
     async (list) => {
       const sorted = sortPlayers(list);
@@ -914,10 +970,10 @@ export default function App() {
     [isAdmin]
   );
 
-  // 6. 선택된 대회 Firestore 실시간 업데이트 헬퍼
+  // 6. 선택된 대회 Firestore 실시간 업데이트 헬퍼 (운영자/최고관리자 및 진행자 점수 저장 허용)
   const updateTourneyField = useCallback(
     async (field, value) => {
-      if (!isAdmin || !activeTourneyId) return;
+      if (!canScore || !activeTourneyId) return;
       try {
         await updateDoc(doc(db, 'tournaments', activeTourneyId), {
           [field]: value,
@@ -927,7 +983,7 @@ export default function App() {
         console.error('Firestore update error:', e);
       }
     },
-    [isAdmin, activeTourneyId]
+    [canScore, activeTourneyId]
   );
 
   // 로그인 전용 처리 함수
@@ -997,7 +1053,7 @@ export default function App() {
         '신청 완료',
         isSuper
           ? `${trimmedName}님, 최고 관리자 계정으로 등록되었습니다.`
-          : `${trimmedName}님의 신규 운영자 계정 등록(권한 신청)이 완료되었습니다.\n최고 관리자가 승인하면 운영자 권한이 활성화됩니다.`
+          : `${trimmedName}님의 신규 계정 등록(권한 신청)이 완료되었습니다.\n최고 관리자가 승인하면 운영자 또는 진행자 권한이 활성화됩니다.`
       );
     } catch (e) {
       setSignupError(`계정 등록 오류: ${e.message}`);
@@ -1025,6 +1081,8 @@ export default function App() {
             role,
             isAdmin,
             isSuperAdmin: role === 'superadmin',
+            isScorer,
+            canScore,
             activeTourneyId,
             setActiveTourneyId,
             openLoginModal: () => {
@@ -1077,13 +1135,13 @@ export default function App() {
                 )}
               </KeyboardAvoidingView>
 
-              {/* 🔐 운영자 로그인 모달 (로그인 전용) */}
+              {/* 🔐 운영자·진행자 로그인 모달 (로그인 전용) */}
               <Modal visible={isLoginModal} transparent animationType="fade">
                 <View style={styles.modalBg}>
                   <View style={[styles.modalBox, { padding: 25 }]}>
-                    <Text style={[styles.sectionTitle, { fontSize: 18, marginBottom: 8 }]}>🔐 운영자 로그인</Text>
+                    <Text style={[styles.sectionTitle, { fontSize: 18, marginBottom: 8 }]}>🔐 운영자 · 진행자 로그인</Text>
                     <Text style={{ fontSize: 12, color: '#666', marginBottom: 18, lineHeight: 18 }}>
-                      일반 관전자는 로그인 없이 대회를 선택해 바로 관람할 수 있습니다. 운영자 및 최고 관리자만 로그인하세요.
+                      일반 관전자는 로그인 없이 대회를 선택해 바로 관람할 수 있습니다. 최고 관리자, 운영자, 진행자만 로그인하세요.
                     </Text>
 
                     <TextInput
@@ -1138,14 +1196,14 @@ export default function App() {
 
                     <View style={{ borderTopWidth: 1, borderColor: '#eee', paddingTop: 14, marginBottom: 10 }}>
                       <Text style={{ fontSize: 12, color: '#777', textAlign: 'center', marginBottom: 8 }}>
-                        운영자 계정이 없으신가요?
+                        운영자·진행자 계정이 없으신가요?
                       </Text>
                       <TouchableOpacity
                         style={[styles.genBtn, { backgroundColor: '#34A853' }]}
                         disabled={authBusy}
                         onPress={openSignupScreen}
                       >
-                        <Text style={styles.genBtnText}>신규 운영자 계정 등록(권한 신청)</Text>
+                        <Text style={styles.genBtnText}>신규 계정 등록(권한 신청)</Text>
                       </TouchableOpacity>
                     </View>
 
@@ -1159,7 +1217,7 @@ export default function App() {
                 </View>
               </Modal>
 
-              {/* 📝 신규 운영자 계정 등록(권한 신청) 전용 화면 */}
+              {/* 📝 신규 계정 등록(권한 신청) 전용 화면 */}
               <Modal visible={isSignupScreen} transparent={false} animationType="slide">
                 <SafeAreaView style={styles.safeArea}>
                   <KeyboardAvoidingView
@@ -1175,7 +1233,7 @@ export default function App() {
                       >
                         <Text style={styles.backBtn}>← 로그인</Text>
                       </TouchableOpacity>
-                      <Text style={styles.headerTitle}>신규 운영자 계정 등록(권한 신청)</Text>
+                      <Text style={styles.headerTitle}>신규 계정 등록(권한 신청)</Text>
                       <TouchableOpacity onPress={() => setIsSignupScreen(false)}>
                         <Text style={[styles.backBtn, { color: '#666' }]}>닫기</Text>
                       </TouchableOpacity>
@@ -1205,7 +1263,7 @@ export default function App() {
                       >
                         <Text style={{ fontSize: 36, textAlign: 'center', marginBottom: 10 }}>📝</Text>
                         <Text style={[styles.sectionTitle, { fontSize: 19, textAlign: 'center', marginBottom: 8 }]}>
-                          신규 운영자 계정 등록(권한 신청)
+                          신규 계정 등록(권한 신청)
                         </Text>
                         <Text
                           style={{
@@ -1216,8 +1274,8 @@ export default function App() {
                             marginBottom: 22
                           }}
                         >
-                          이름, 이메일, 비밀번호를 입력하여 신규 운영자 계정을 신청하세요.{'\n'}
-                          등록 후 최고 관리자가 승인하면 대회 운영 권한이 부여됩니다.
+                          이름, 이메일, 비밀번호를 입력하여 계정을 신청하세요.{'\n'}
+                          등록 후 최고 관리자가 승인하면 운영자 또는 진행자 권한이 부여됩니다.
                         </Text>
 
                         <Text style={styles.fieldLabel}>이름</Text>
@@ -1291,7 +1349,7 @@ export default function App() {
                           onPress={handleSignup}
                         >
                           <Text style={styles.genBtnText}>
-                            {signupBusy ? '신청 처리 중...' : '신규 운영자 계정 등록 신청'}
+                            {signupBusy ? '신청 처리 중...' : '신규 계정 등록 신청'}
                           </Text>
                         </TouchableOpacity>
 
@@ -1310,7 +1368,7 @@ export default function App() {
                           }}
                         >
                           <Text style={{ fontWeight: 'bold', color: '#1A73E8', fontSize: 14 }}>
-                            ← 운영자 로그인 화면으로 돌아가기
+                            ← 로그인 화면으로 돌아가기
                           </Text>
                         </TouchableOpacity>
                       </View>
@@ -1326,12 +1384,21 @@ export default function App() {
   );
 }
 
+
+// Part 4. 루트 App 컴포넌트 — 인증·DB 실시간 동기화 및 로그인/가입 모달 끝까지
+
+
+
+// Part 5. 로비 화면 — 다중 대회 선택 및 최고 관리자 권한 관리
+// 주요 내용: 진행 중인 대회 목록 실시간 조회, 새 대회 개설/삭제(최고 관리자 전용) 공용 선수 DB 바로가기 버튼(운영자/최고관리자 전용) 최고 관리자 전용 운영자·진행자 ID 즉시 발급 및 기존 가입자 권한 지정/해제/삭제 모달(showAdminManage)
+
+
 // ==========================================
 // 🚀 화면 1: 다중 대회 선택 로비 및 최고 관리자 권한 관리
 // ==========================================
 function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
   const { t, toggleLocale } = useContext(TranslationContext);
-  const { user, userName, role, isAdmin, isSuperAdmin, setActiveTourneyId, openLoginModal, logout } =
+  const { user, userName, role, isAdmin, isSuperAdmin, isScorer, setActiveTourneyId, openLoginModal, logout } =
     useContext(AuthContext);
   const { globalPlayers } = useContext(TournamentContext);
 
@@ -1339,12 +1406,13 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
   const [newTourneyName, setNewTourneyName] = useState('');
   const [creatingTourney, setCreatingTourney] = useState(false);
 
-  // 최고 관리자 전용: 운영자 ID 권한 관리 모달 상태
+  // 최고 관리자 전용: 운영자·진행자 ID 권한 관리 모달 상태
   const [showAdminManage, setShowAdminManage] = useState(false);
   const [userRolesList, setUserRolesList] = useState([]);
   const [newOpEmail, setNewOpEmail] = useState('');
   const [newOpPw, setNewOpPw] = useState('');
   const [newOpMemo, setNewOpMemo] = useState('');
+  const [newOpRole, setNewOpRole] = useState('admin'); // 'admin' | 'scorer'
   const [opCreating, setOpCreating] = useState(false);
 
   // 실시간 진행 중 대회 목록 구독
@@ -1360,7 +1428,7 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
     return () => unsub();
   }, []);
 
-  // 최고 관리자 권한 관리 모달 열릴 때 전체 사용자/운영자 목록 실시간 구독
+  // 최고 관리자 권한 관리 모달 열릴 때 전체 사용자/운영자/진행자 목록 실시간 구독
   useEffect(() => {
     if (!isSuperAdmin || !showAdminManage) return;
     const unsub = onSnapshot(collection(db, 'userRoles'), (snapshot) => {
@@ -1369,8 +1437,8 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
         list.push({ id: docSnap.id, ...docSnap.data() });
       });
       list.sort((a, b) => {
-        const order = { superadmin: 0, admin: 1, guest: 2 };
-        return (order[a.role] ?? 3) - (order[b.role] ?? 3);
+        const order = { superadmin: 0, admin: 1, scorer: 2, guest: 3 };
+        return (order[a.role] ?? 4) - (order[b.role] ?? 4);
       });
       setUserRolesList(list);
     });
@@ -1421,11 +1489,11 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
     }
   };
 
-  // 최고 관리자 전용: 새 운영자 계정 직접 발급
+  // 최고 관리자 전용: 새 운영자 또는 진행자 계정 직접 발급
   const handleCreateOperatorAccount = async () => {
     const email = newOpEmail.trim();
     if (!email || newOpPw.length < 6) {
-      Alert.alert('입력 확인', '운영자 이메일과 6자 이상의 초기 비밀번호를 입력해주세요.');
+      Alert.alert('입력 확인', '이메일과 6자 이상의 초기 비밀번호를 입력해주세요.');
       return;
     }
     setOpCreating(true);
@@ -1435,14 +1503,15 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
         name: newOpMemo.trim(),
         email,
         memo: newOpMemo.trim(),
-        role: 'admin',
+        role: newOpRole,
         createdAt: serverTimestamp()
       });
       await signOut(secondaryAuth);
+      const createdRoleLabel = newOpRole === 'scorer' ? '진행자' : '운영자';
       setNewOpEmail('');
       setNewOpPw('');
       setNewOpMemo('');
-      Alert.alert('발급 완료', `[${email}] 운영자 계정이 생성되었습니다.`);
+      Alert.alert('발급 완료', `[${email}] ${createdRoleLabel} 계정이 생성되었습니다.`);
     } catch (e) {
       Alert.alert('계정 생성 오류', e.message);
     } finally {
@@ -1450,10 +1519,9 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
     }
   };
 
-  // 최고 관리자 전용: 기존 계정의 운영자 권한 토글 (admin <-> guest)
-  const handleToggleUserRole = async (targetUser) => {
-    if (!isSuperAdmin || targetUser.role === 'superadmin') return;
-    const nextRole = targetUser.role === 'admin' ? 'guest' : 'admin';
+  // 최고 관리자 전용: 기존 계정의 권한 지정 ('admin' | 'scorer' | 'guest')
+  const handleSetUserRole = async (targetUser, nextRole) => {
+    if (!isSuperAdmin || targetUser.role === 'superadmin' || targetUser.role === nextRole) return;
     try {
       await updateDoc(doc(db, 'userRoles', targetUser.id), {
         role: nextRole,
@@ -1490,7 +1558,7 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
         <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
           {!user ? (
             <TouchableOpacity style={styles.smallBadge} onPress={openLoginModal}>
-              <Text style={{ color: '#1A73E8', fontWeight: 'bold', fontSize: 13 }}>🔐 운영자 로그인</Text>
+              <Text style={{ color: '#1A73E8', fontWeight: 'bold', fontSize: 13 }}>🔐 운영자 · 진행자 로그인</Text>
             </TouchableOpacity>
           ) : (
             <>
@@ -1499,8 +1567,21 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
                   styles.smallBadge,
                   {
                     backgroundColor:
-                      role === 'superadmin' ? '#FFF8E1' : role === 'admin' ? '#EAF3DE' : '#f0f0f0',
-                    borderColor: role === 'superadmin' ? '#FBC02D' : role === 'admin' ? '#81C784' : '#ccc'
+                      role === 'superadmin'
+                        ? '#FFF8E1'
+                        : role === 'admin'
+                        ? '#EAF3DE'
+                        : role === 'scorer'
+                        ? '#E0F2F1'
+                        : '#f0f0f0',
+                    borderColor:
+                      role === 'superadmin'
+                        ? '#FBC02D'
+                        : role === 'admin'
+                        ? '#81C784'
+                        : role === 'scorer'
+                        ? '#4DB6AC'
+                        : '#ccc'
                   }
                 ]}
               >
@@ -1508,13 +1589,22 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
                   style={{
                     fontWeight: 'bold',
                     fontSize: 12,
-                    color: role === 'superadmin' ? '#F57F17' : role === 'admin' ? '#2E7D32' : '#666'
+                    color:
+                      role === 'superadmin'
+                        ? '#F57F17'
+                        : role === 'admin'
+                        ? '#2E7D32'
+                        : role === 'scorer'
+                        ? '#00695C'
+                        : '#666'
                   }}
                 >
                   {role === 'superadmin'
                     ? `👑 최고관리자 (${displayIdentity})`
                     : role === 'admin'
                     ? `👨‍💻 운영자 (${displayIdentity})`
+                    : role === 'scorer'
+                    ? `📝 진행자 (${displayIdentity})`
                     : `👀 승인대기 (${displayIdentity})`}
                 </Text>
               </View>
@@ -1524,7 +1614,7 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
                   style={[styles.smallBadge, { backgroundColor: '#E8F0FE', borderColor: '#1A73E8' }]}
                   onPress={() => setShowAdminManage(true)}
                 >
-                  <Text style={{ color: '#1A73E8', fontWeight: 'bold', fontSize: 12 }}>⚙️ 운영자 권한 관리</Text>
+                  <Text style={{ color: '#1A73E8', fontWeight: 'bold', fontSize: 12 }}>⚙️ 운영자·진행자 권한 관리</Text>
                 </TouchableOpacity>
               )}
 
@@ -1555,7 +1645,7 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
           참가 또는 실시간 관전할 대회를 선택해주세요
         </Text>
 
-        {/* 운영자/최고관리자 전용: 로비에서 공용 선수 DB 바로 관리 */}
+        {/* 운영자/최고관리자 전용: 로비에서 공용 선수 DB 바로 관리 (진행자·일반 관전자는 숨김) */}
         {isAdmin && (
           <View style={{ width: '100%', maxWidth: 560, marginBottom: 14 }}>
             <TouchableOpacity
@@ -1617,8 +1707,12 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
                   >
                     <Text style={[styles.menuBtnText, { fontSize: 17, textAlign: 'left' }]}>🏆 {item.name}</Text>
                     <Text style={{ color: '#dce8fc', fontSize: 12, marginTop: 4 }}>
-                      공용 선수 DB {globalPlayers.length}명 · 예선 {lCount}개 조 ·{' '}
-                      {role === 'guest' ? '실시간 관전 입장 →' : '운영 관리 입장 →'}
+                      {isAdmin ? `공용 선수 DB ${globalPlayers.length}명 · ` : ''}예선 {lCount}개 조 ·{' '}
+                      {isAdmin
+                        ? '운영 관리 입장 →'
+                        : isScorer
+                        ? '점수 입력 입장 →'
+                        : '실시간 관전 입장 →'}
                     </Text>
                   </TouchableOpacity>
 
@@ -1670,16 +1764,17 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
         </View>
       </ScrollView>
 
-      {/* 👑 최고 관리자 전용: 운영자 ID 권한 관리 모달 */}
+      {/* 👑 최고 관리자 전용: 운영자·진행자 ID 권한 관리 모달 */}
       <Modal visible={showAdminManage} transparent animationType="slide">
         <View style={styles.modalBg}>
-          <View style={[styles.modalBox, { maxWidth: 520, maxHeight: '85%', padding: 22 }]}>
-            <Text style={[styles.sectionTitle, { fontSize: 18, marginBottom: 6 }]}>👑 운영자 ID 및 권한 관리</Text>
-            <Text style={{ fontSize: 12, color: '#666', marginBottom: 15 }}>
-              새 운영자 계정을 직접 생성하거나, 가입 신청된 계정의 운영자 권한을 실시간으로 부여·해제할 수 있습니다.
+          <View style={[styles.modalBox, { maxWidth: 540, maxHeight: '88%', padding: 22 }]}>
+            <Text style={[styles.sectionTitle, { fontSize: 18, marginBottom: 6 }]}>👑 운영자 · 진행자 ID 및 권한 관리</Text>
+            <Text style={{ fontSize: 12, color: '#666', marginBottom: 14, lineHeight: 18 }}>
+              • <Text style={{ fontWeight: 'bold', color: '#2E7D32' }}>운영자</Text>: 선수 DB, 조 편성, 대진표 생성 및 점수 입력 전체 권한{'\n'}
+              • <Text style={{ fontWeight: 'bold', color: '#00695C' }}>진행자</Text>: 선수 DB·대진표 생성 불가, 경기 점수 및 승자 입력·수정 전용
             </Text>
 
-            {/* 새 운영자 계정 직접 발급 영역 */}
+            {/* 새 운영자·진행자 계정 직접 발급 영역 */}
             <View
               style={{
                 backgroundColor: '#f4f7fb',
@@ -1691,15 +1786,52 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
               }}
             >
               <Text style={{ fontSize: 13, fontWeight: 'bold', color: '#1A73E8', marginBottom: 8 }}>
-                1. 새 운영자 ID 즉시 발급
+                1. 새 운영자 · 진행자 ID 즉시 발급
               </Text>
+
+              {/* 발급 권한 선택 */}
+              <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10 }}>
+                <TouchableOpacity
+                  onPress={() => setNewOpRole('admin')}
+                  style={{
+                    flex: 1,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    borderWidth: 1.5,
+                    borderColor: newOpRole === 'admin' ? '#2E7D32' : '#ccc',
+                    backgroundColor: newOpRole === 'admin' ? '#EAF3DE' : '#fff',
+                    alignItems: 'center'
+                  }}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: 'bold', color: newOpRole === 'admin' ? '#2E7D32' : '#666' }}>
+                    👨‍💻 운영자 (전체 운영)
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={() => setNewOpRole('scorer')}
+                  style={{
+                    flex: 1,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    borderWidth: 1.5,
+                    borderColor: newOpRole === 'scorer' ? '#00695C' : '#ccc',
+                    backgroundColor: newOpRole === 'scorer' ? '#E0F2F1' : '#fff',
+                    alignItems: 'center'
+                  }}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: 'bold', color: newOpRole === 'scorer' ? '#00695C' : '#666' }}>
+                    📝 진행자 (점수 입력 전용)
+                  </Text>
+                </TouchableOpacity>
+              </View>
+
               <View style={{ flexDirection: 'row', gap: 8, marginBottom: 8 }}>
                 <TextInput
                   style={[
                     styles.input,
                     { flex: 1, minHeight: 38, backgroundColor: '#fff', borderRadius: 6, paddingHorizontal: 10, marginRight: 0 }
                   ]}
-                  placeholder="운영자 이메일"
+                  placeholder="이메일 주소"
                   placeholderTextColor="#999"
                   autoCapitalize="none"
                   value={newOpEmail}
@@ -1729,7 +1861,10 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
                   onChangeText={setNewOpMemo}
                 />
                 <TouchableOpacity
-                  style={[styles.addBtn, { height: 38, backgroundColor: '#34A853' }]}
+                  style={[
+                    styles.addBtn,
+                    { height: 38, backgroundColor: newOpRole === 'scorer' ? '#00897B' : '#34A853' }
+                  ]}
                   disabled={opCreating}
                   onPress={handleCreateOperatorAccount}
                 >
@@ -1738,7 +1873,7 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
               </View>
             </View>
 
-            {/* 등록된 사용자 목록 및 권한 토글 */}
+            {/* 등록된 사용자 목록 및 권한 지정 */}
             <Text style={{ fontSize: 13, fontWeight: 'bold', color: '#333', marginBottom: 8 }}>
               2. 등록된 계정 권한 목록 ({userRolesList.length}명)
             </Text>
@@ -1746,14 +1881,13 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
               {userRolesList.map((uItem) => {
                 const isItemSuper = uItem.role === 'superadmin';
                 const isItemAdmin = uItem.role === 'admin';
+                const isItemScorer = uItem.role === 'scorer';
+                const isItemGuest = !isItemSuper && !isItemAdmin && !isItemScorer;
                 const displayName = uItem.name || uItem.memo || '';
                 return (
                   <View
                     key={uItem.id}
                     style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
                       paddingVertical: 10,
                       paddingHorizontal: 10,
                       borderBottomWidth: 1,
@@ -1761,45 +1895,102 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
                       backgroundColor: isItemSuper ? '#FFFDE7' : '#fff'
                     }}
                   >
-                    <View style={{ flex: 1, paddingRight: 8 }}>
-                      <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#333' }}>
-                        {displayName ? `${displayName} (${uItem.email})` : uItem.email}
-                      </Text>
-                      <Text style={{ fontSize: 11, color: '#666', marginTop: 2 }}>
-                        {isItemSuper
-                          ? '👑 최고 관리자 (변경 불가)'
-                          : isItemAdmin
-                          ? '👨‍💻 운영자 (편집 권한 보유)'
-                          : '👀 일반/승인대기 (관전 전용)'}
-                        {uItem.memo && uItem.memo !== displayName ? ` · ${uItem.memo}` : ''}
-                      </Text>
-                    </View>
-
-                    {!isItemSuper && (
-                      <View style={{ flexDirection: 'row', gap: 6 }}>
-                        <TouchableOpacity
-                          onPress={() => handleToggleUserRole(uItem)}
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <View style={{ flex: 1, paddingRight: 8 }}>
+                        <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#333' }}>
+                          {displayName ? `${displayName} (${uItem.email})` : uItem.email}
+                        </Text>
+                        <Text
                           style={{
-                            paddingVertical: 6,
-                            paddingHorizontal: 10,
-                            borderRadius: 6,
-                            backgroundColor: isItemAdmin ? '#FBBC04' : '#1A73E8'
+                            fontSize: 11,
+                            marginTop: 2,
+                            fontWeight: '600',
+                            color: isItemSuper
+                              ? '#F57F17'
+                              : isItemAdmin
+                              ? '#2E7D32'
+                              : isItemScorer
+                              ? '#00695C'
+                              : '#666'
                           }}
                         >
-                          <Text style={{ color: '#fff', fontSize: 11, fontWeight: 'bold' }}>
-                            {isItemAdmin ? '권한 해제' : '운영자 지정'}
-                          </Text>
-                        </TouchableOpacity>
+                          {isItemSuper
+                            ? '👑 최고 관리자 (변경 불가)'
+                            : isItemAdmin
+                            ? '👨‍💻 운영자 (전체 편집 권한)'
+                            : isItemScorer
+                            ? '📝 진행자 (점수 입력·수정 전용)'
+                            : '👀 일반/승인대기 (관전 전용)'}
+                          {uItem.memo && uItem.memo !== displayName ? ` · ${uItem.memo}` : ''}
+                        </Text>
+                      </View>
+
+                      {!isItemSuper && (
                         <TouchableOpacity
                           onPress={() => handleRemoveUserRoleDoc(uItem)}
                           style={{
-                            paddingVertical: 6,
+                            paddingVertical: 5,
                             paddingHorizontal: 8,
                             borderRadius: 6,
                             backgroundColor: '#fdeeea'
                           }}
                         >
                           <Text style={{ color: '#EA4335', fontSize: 11, fontWeight: 'bold' }}>삭제</Text>
+                        </TouchableOpacity>
+                      )}
+                    </View>
+
+                    {!isItemSuper && (
+                      <View style={{ flexDirection: 'row', gap: 6, marginTop: 8 }}>
+                        <TouchableOpacity
+                          onPress={() => handleSetUserRole(uItem, 'admin')}
+                          style={{
+                            flex: 1,
+                            paddingVertical: 6,
+                            borderRadius: 6,
+                            alignItems: 'center',
+                            backgroundColor: isItemAdmin ? '#2E7D32' : '#f0f0f0',
+                            borderWidth: 1,
+                            borderColor: isItemAdmin ? '#2E7D32' : '#ddd'
+                          }}
+                        >
+                          <Text style={{ color: isItemAdmin ? '#fff' : '#555', fontSize: 11, fontWeight: 'bold' }}>
+                            운영자
+                          </Text>
+                        </TouchableOpacity>
+
+                        <TouchableOpacity
+                          onPress={() => handleSetUserRole(uItem, 'scorer')}
+                          style={{
+                            flex: 1,
+                            paddingVertical: 6,
+                            borderRadius: 6,
+                            alignItems: 'center',
+                            backgroundColor: isItemScorer ? '#00897B' : '#f0f0f0',
+                            borderWidth: 1,
+                            borderColor: isItemScorer ? '#00897B' : '#ddd'
+                          }}
+                        >
+                          <Text style={{ color: isItemScorer ? '#fff' : '#555', fontSize: 11, fontWeight: 'bold' }}>
+                            진행자
+                          </Text>
+                        </TouchableOpacity>
+
+                        <TouchableOpacity
+                          onPress={() => handleSetUserRole(uItem, 'guest')}
+                          style={{
+                            flex: 1,
+                            paddingVertical: 6,
+                            borderRadius: 6,
+                            alignItems: 'center',
+                            backgroundColor: isItemGuest ? '#757575' : '#f0f0f0',
+                            borderWidth: 1,
+                            borderColor: isItemGuest ? '#757575' : '#ddd'
+                          }}
+                        >
+                          <Text style={{ color: isItemGuest ? '#fff' : '#555', fontSize: 11, fontWeight: 'bold' }}>
+                            관전(해제)
+                          </Text>
                         </TouchableOpacity>
                       </View>
                     )}
@@ -1820,6 +2011,15 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
     </View>
   );
 }
+
+// Part 5. 로비 화면 — 다중 대회 선택 및 최고 관리자 권한 관리 끝까지
+
+
+
+// Part 6. 대회 내부 라우터, 홈 대시보드 및 사용 설명서
+// 주요 내용: 대회 입장 후 화면 전환 라우터(MainAppRouter) 대회 메인 대시보드 및 권한 배너 표시(HomeScreen) 4개 섹션으로 구성된 앱 사용 설명서(ManualScreen)
+
+
 
 // ==========================================
 // 🚀 화면 2: 선택된 대회 내부 라우터 및 대시보드
@@ -1847,7 +2047,7 @@ function MainAppRouter() {
 
 function HomeScreen({ setScreen }) {
   const { t, toggleLocale } = useContext(TranslationContext);
-  const { user, role, isAdmin, setActiveTourneyId, openLoginModal, logout } = useContext(AuthContext);
+  const { user, role, isAdmin, isScorer, setActiveTourneyId, openLoginModal, logout } = useContext(AuthContext);
   const { tourneyName } = useContext(TournamentContext);
 
   return (
@@ -1862,7 +2062,7 @@ function HomeScreen({ setScreen }) {
       <View style={{ position: 'absolute', top: 20, right: 20, flexDirection: 'row', gap: 8 }}>
         {!user ? (
           <TouchableOpacity style={styles.langSwitchBtnInline} onPress={openLoginModal}>
-            <Text style={[styles.langSwitchText, { color: '#1A73E8' }]}>🔐 운영자 로그인</Text>
+            <Text style={[styles.langSwitchText, { color: '#1A73E8' }]}>🔐 운영자 · 진행자 로그인</Text>
           </TouchableOpacity>
         ) : (
           <TouchableOpacity
@@ -1885,17 +2085,25 @@ function HomeScreen({ setScreen }) {
           paddingVertical: 6,
           paddingHorizontal: 14,
           borderRadius: 20,
-          backgroundColor: isAdmin ? '#EAF3DE' : '#FFF3E0',
+          backgroundColor: isAdmin ? '#EAF3DE' : isScorer ? '#E0F2F1' : '#FFF3E0',
           borderWidth: 1,
-          borderColor: isAdmin ? '#81C784' : '#FFB74D',
+          borderColor: isAdmin ? '#81C784' : isScorer ? '#4DB6AC' : '#FFB74D',
           marginBottom: 28
         }}
       >
-        <Text style={{ fontSize: 13, fontWeight: 'bold', color: isAdmin ? '#2E7D32' : '#E65100' }}>
+        <Text
+          style={{
+            fontSize: 13,
+            fontWeight: 'bold',
+            color: isAdmin ? '#2E7D32' : isScorer ? '#00695C' : '#E65100'
+          }}
+        >
           {role === 'superadmin'
             ? t('superAdminBanner')
             : isAdmin
             ? t('adminBanner')
+            : isScorer
+            ? t('scorerBanner')
             : t('spectatorBanner')}
         </Text>
       </View>
@@ -1907,13 +2115,17 @@ function HomeScreen({ setScreen }) {
           </TouchableOpacity>
         )}
         <TouchableOpacity style={[styles.menuBtn, { backgroundColor: '#1A73E8' }]} onPress={() => setScreen('League')}>
-          <Text style={styles.menuBtnText}>{isAdmin ? t('leagueBtn') : t('leagueSpectateBtn')}</Text>
+          <Text style={styles.menuBtnText}>
+            {isAdmin ? t('leagueBtn') : isScorer ? t('leagueScoreBtn') : t('leagueSpectateBtn')}
+          </Text>
         </TouchableOpacity>
         <TouchableOpacity
           style={[styles.menuBtn, { backgroundColor: '#FBBC04' }]}
           onPress={() => setScreen('Tournament')}
         >
-          <Text style={styles.menuBtnText}>{isAdmin ? t('tournamentBtn') : t('tournamentSpectateBtn')}</Text>
+          <Text style={styles.menuBtnText}>
+            {isAdmin ? t('tournamentBtn') : isScorer ? t('tournamentScoreBtn') : t('tournamentSpectateBtn')}
+          </Text>
         </TouchableOpacity>
       </View>
 
@@ -1998,6 +2210,10 @@ function ManualScreen({ setScreen }) {
               {t('manualS4B2Desc')}
             </Text>
             <Text style={styles.manualText}>
+              • <Text style={[styles.boldText, { color: '#00695C' }]}>{t('manualS4ScorerTitle')}</Text>{' '}
+              {t('manualS4ScorerDesc')}
+            </Text>
+            <Text style={styles.manualText}>
               • <Text style={styles.boldText}>{t('manualS4B3Title')}</Text> {t('manualS4B3Desc')}
             </Text>
           </View>
@@ -2015,12 +2231,30 @@ function ManualScreen({ setScreen }) {
   );
 }
 
+// Part 6. 대회 내부 라우터, 홈 대시보드 및 사용 설명서 끝까지
+
+
+
+// Part 7. 전체 대회 공용 선수 관리 DB 화면 
+// 주요 내용: 클럽(소속)별 필터 탭 및 새 클럽 생성(isAddClubModal) 선수 개별 등록/수정/삭제(addPlayer, openEditModal, handleSaveEditPlayer, renderPlayerItem) 텍스트 붙여넣기 일괄 등록(handleImport) 및 클럽별/전체 명단 공유(handleExportTarget)
+
+
 // ==========================================
 // 👥 선수 관리 DB (전체 대회 공용 - 운영자/최고관리자 전용)
 // ==========================================
 function PlayerManagerScreen({ setScreen }) {
   const { t } = useContext(TranslationContext);
-  const { globalPlayers, updatePlayers } = useContext(TournamentContext);
+  const { activeTourneyId } = useContext(AuthContext);
+  const {
+    globalPlayers,
+    updatePlayers,
+    leagueSessions,
+    updateLeagueSessions,
+    tourneySessions,
+    updateTourneySessions,
+    savedTemplates,
+    updateSavedTemplates
+  } = useContext(TournamentContext);
 
   const [name, setName] = useState('');
   const [selectedClub, setSelectedClub] = useState(null);
@@ -2029,6 +2263,12 @@ function PlayerManagerScreen({ setScreen }) {
   const [importText, setImportText] = useState('');
   const [isImportModal, setIsImportModal] = useState(false);
   const [isExportModal, setIsExportModal] = useState(false);
+
+  // 선수 정보 수정 모달 상태
+  const [editingPlayer, setEditingPlayer] = useState(null);
+  const [editDivision, setEditDivision] = useState('');
+  const [editPlayerName, setEditPlayerName] = useState('');
+  const [editClub, setEditClub] = useState('');
 
   const clubs = useMemo(() => {
     const set = new Set(globalPlayers.map((p) => p.club || DEFAULT_CLUB_KEY));
@@ -2053,6 +2293,147 @@ function PlayerManagerScreen({ setScreen }) {
     }
     updatePlayers([...globalPlayers, { name: trimmed, club: selectedClub || DEFAULT_CLUB_KEY }]);
     setName('');
+  };
+
+  // 선수 수정 모달 열기 (기존 이름에서 부수 숫자와 순수 이름 분리)
+  const openEditModal = (player) => {
+    const rawName = String(player?.name || '').trim();
+    const match = rawName.match(/^(\d+)\s*(.+)$/);
+    if (match) {
+      setEditDivision(match[1]);
+      setEditPlayerName(match[2]);
+    } else {
+      setEditDivision('');
+      setEditPlayerName(rawName);
+    }
+    setEditClub(!player?.club || player.club === DEFAULT_CLUB_KEY ? '' : player.club);
+    setEditingPlayer(player);
+  };
+
+  // 수정된 선수 정보 저장 및 현재 대회 데이터 동기화
+  const handleSaveEditPlayer = () => {
+    if (!editingPlayer) return;
+    const rawNameInput = editPlayerName.trim();
+    if (!rawNameInput) {
+      Alert.alert(t('notice'), t('enterName'));
+      return;
+    }
+
+    const cleanDivision = editDivision.trim();
+    const pureName = cleanDivision ? rawNameInput.replace(/^\d+\s*/, '') : rawNameInput;
+    if (!pureName) {
+      Alert.alert(t('notice'), t('enterName'));
+      return;
+    }
+
+    const finalName = cleanDivision ? `${cleanDivision}${pureName}` : pureName;
+    const trimmedClub = editClub.trim();
+    const finalClub = !trimmedClub || trimmedClub === t('defaultClub') ? DEFAULT_CLUB_KEY : trimmedClub;
+
+    const isDuplicate = globalPlayers.some(
+      (p) => p.name !== editingPlayer.name && normalizeName(p) === normalizeName(finalName)
+    );
+    if (isDuplicate) {
+      Alert.alert(t('notice'), t('alreadyRegistered'));
+      return;
+    }
+
+    const oldName = editingPlayer.name;
+    const updatedGlobal = globalPlayers.map((p) =>
+      p.name === oldName ? { ...p, name: finalName, club: finalClub, division: cleanDivision } : p
+    );
+    updatePlayers(updatedGlobal);
+
+    // 이름(또는 부수)이 변경된 경우 현재 입장한 대회의 리그전·토너먼트·템플릿 데이터에도 반영
+    if (oldName !== finalName && activeTourneyId) {
+      if (Array.isArray(leagueSessions) && leagueSessions.length > 0) {
+        let leagueChanged = false;
+        const nextLeague = leagueSessions.map((s) => {
+          const hasInPlayers = (s.players || []).includes(oldName);
+          const hasInMatches = (s.matches || []).some(
+            (m) => m.p1 === oldName || m.p2 === oldName || m.referee === oldName
+          );
+          const hasInTie = s.tieBreakers && Object.prototype.hasOwnProperty.call(s.tieBreakers, oldName);
+          if (!hasInPlayers && !hasInMatches && !hasInTie) return s;
+
+          leagueChanged = true;
+          const nextPlayers = sortPlayers(
+            (s.players || []).map((n) => (n === oldName ? finalName : n))
+          );
+          const nextMatches = (s.matches || []).map((m) => ({
+            ...m,
+            p1: m.p1 === oldName ? finalName : m.p1,
+            p2: m.p2 === oldName ? finalName : m.p2,
+            referee: m.referee === oldName ? finalName : m.referee
+          }));
+          const nextTieBreakers = { ...(s.tieBreakers || {}) };
+          if (hasInTie) {
+            nextTieBreakers[finalName] = nextTieBreakers[oldName];
+            delete nextTieBreakers[oldName];
+          }
+          return { ...s, players: nextPlayers, matches: nextMatches, tieBreakers: nextTieBreakers };
+        });
+        if (leagueChanged) updateLeagueSessions(nextLeague);
+      }
+
+      if (Array.isArray(tourneySessions) && tourneySessions.length > 0) {
+        let tourneyChanged = false;
+        const nextTourney = tourneySessions.map((s) => {
+          const hasImported = (s.importedPlayers || []).includes(oldName);
+          const hasSeed = s.seeds && Object.values(s.seeds).includes(oldName);
+          const hasEntry = (s.entryList || []).includes(oldName);
+          const hasRound = (s.rounds || []).some((r) =>
+            r.some((m) => m && (m.p1 === oldName || m.p2 === oldName || m.winner === oldName))
+          );
+          if (!hasImported && !hasSeed && !hasEntry && !hasRound) return s;
+
+          tourneyChanged = true;
+          const nextImported = s.importedPlayers
+            ? s.importedPlayers.map((n) => (n === oldName ? finalName : n))
+            : null;
+          const nextSeeds = { ...(s.seeds || {}) };
+          Object.keys(nextSeeds).forEach((k) => {
+            if (nextSeeds[k] === oldName) nextSeeds[k] = finalName;
+          });
+          const nextEntry = (s.entryList || []).map((n) => (n === oldName ? finalName : n));
+          const nextRounds = (s.rounds || []).map((r) =>
+            r.map((m) =>
+              !m
+                ? m
+                : {
+                    ...m,
+                    p1: m.p1 === oldName ? finalName : m.p1,
+                    p2: m.p2 === oldName ? finalName : m.p2,
+                    winner: m.winner === oldName ? finalName : m.winner
+                  }
+            )
+          );
+          return {
+            ...s,
+            importedPlayers: nextImported,
+            seeds: nextSeeds,
+            entryList: nextEntry,
+            rounds: nextRounds
+          };
+        });
+        if (tourneyChanged) updateTourneySessions(nextTourney);
+      }
+
+      if (Array.isArray(savedTemplates) && savedTemplates.length > 0) {
+        let tplChanged = false;
+        const nextTemplates = savedTemplates.map((tpl) => {
+          if (!(tpl.players || []).includes(oldName)) return tpl;
+          tplChanged = true;
+          return {
+            ...tpl,
+            players: sortPlayers(tpl.players.map((n) => (n === oldName ? finalName : n)))
+          };
+        });
+        if (tplChanged) updateSavedTemplates(nextTemplates);
+      }
+    }
+
+    setEditingPlayer(null);
   };
 
   const addClub = () => {
@@ -2130,18 +2511,35 @@ function PlayerManagerScreen({ setScreen }) {
 
   const renderPlayerItem = ({ item }) => (
     <View style={styles.playerListItem}>
-      <View>
+      <View style={{ flex: 1, paddingRight: 10 }}>
         <Text style={styles.playerListName}>{item.name}</Text>
         <Text style={styles.playerListSub}>[{getDisplayClubName(item.club, t)}]</Text>
       </View>
-      <TouchableOpacity
-        style={styles.playerDeleteBtn}
-        onPress={() => updatePlayers(globalPlayers.filter((x) => x.name !== item.name))}
-      >
-        <Text style={{ color: '#EA4335', fontWeight: 'bold' }}>{t('delete')}</Text>
-      </TouchableOpacity>
+      <View style={styles.playerItemActions}>
+        <TouchableOpacity style={styles.playerEditBtn} onPress={() => openEditModal(item)}>
+          <Text style={{ color: '#1A73E8', fontWeight: 'bold' }}>{t('edit')}</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.playerDeleteBtn}
+          onPress={() => updatePlayers(globalPlayers.filter((x) => x.name !== item.name))}
+        >
+          <Text style={{ color: '#EA4335', fontWeight: 'bold' }}>{t('delete')}</Text>
+        </TouchableOpacity>
+      </View>
     </View>
   );
+
+  // 수정 모달 미리보기 문자열 계산
+  const previewCombinedName = useMemo(() => {
+    const cleanDiv = editDivision.trim();
+    const cleanNm = cleanDiv ? editPlayerName.trim().replace(/^\d+\s*/, '') : editPlayerName.trim();
+    return cleanDiv ? `${cleanDiv}${cleanNm}` : cleanNm;
+  }, [editDivision, editPlayerName]);
+
+  const previewClubLabel = useMemo(() => {
+    const trimmed = editClub.trim();
+    return !trimmed || trimmed === t('defaultClub') ? t('defaultClub') : trimmed;
+  }, [editClub, t]);
 
   return (
     <View style={styles.screenContainer}>
@@ -2226,6 +2624,154 @@ function PlayerManagerScreen({ setScreen }) {
         maxToRenderPerBatch={20}
         windowSize={10}
       />
+
+      {/* ✏️ 선수 정보(부수·이름·클럽) 수정 모달 */}
+      <Modal visible={!!editingPlayer} transparent animationType="fade">
+        <View style={styles.modalBg}>
+          <View style={[styles.modalBox, { padding: 25 }]}>
+            <Text style={[styles.sectionTitle, { fontSize: 18, marginBottom: 12 }]}>
+              ✏️ {t('editPlayerTitle')}
+            </Text>
+
+            <View
+              style={{
+                backgroundColor: '#eef2f6',
+                paddingVertical: 8,
+                paddingHorizontal: 12,
+                borderRadius: 8,
+                marginBottom: 16
+              }}
+            >
+              <Text style={{ fontSize: 13, fontWeight: 'bold', color: '#1A73E8', textAlign: 'center' }}>
+                {t('previewDisplayName', {
+                  club: previewClubLabel,
+                  name: previewCombinedName || '-'
+                })}
+              </Text>
+            </View>
+
+            <View style={{ flexDirection: 'row', gap: 10, marginBottom: 14 }}>
+              <View style={{ flex: 0.42 }}>
+                <Text style={styles.fieldLabel}>{t('playerDivisionLabel')}</Text>
+                <TextInput
+                  style={[
+                    styles.input,
+                    {
+                      flex: 0,
+                      width: '100%',
+                      marginRight: 0,
+                      backgroundColor: '#f9f9f9',
+                      borderRadius: 8,
+                      paddingHorizontal: 10,
+                      textAlign: 'center'
+                    }
+                  ]}
+                  placeholder={t('playerDivisionPlaceholder')}
+                  placeholderTextColor="#999"
+                  keyboardType="numeric"
+                  value={editDivision}
+                  onChangeText={(v) => setEditDivision(v.replace(/[^0-9]/g, ''))}
+                  maxLength={3}
+                />
+              </View>
+
+              <View style={{ flex: 0.58 }}>
+                <Text style={styles.fieldLabel}>{t('playerNameLabel')}</Text>
+                <TextInput
+                  style={[
+                    styles.input,
+                    {
+                      flex: 0,
+                      width: '100%',
+                      marginRight: 0,
+                      backgroundColor: '#f9f9f9',
+                      borderRadius: 8,
+                      paddingHorizontal: 12
+                    }
+                  ]}
+                  placeholder={t('playerNameOnlyPlaceholder')}
+                  placeholderTextColor="#999"
+                  value={editPlayerName}
+                  onChangeText={setEditPlayerName}
+                  maxLength={12}
+                />
+              </View>
+            </View>
+
+            <Text style={styles.fieldLabel}>{t('playerClubLabel')}</Text>
+            <TextInput
+              style={[
+                styles.input,
+                {
+                  flex: 0,
+                  width: '100%',
+                  marginRight: 0,
+                  marginBottom: 10,
+                  backgroundColor: '#f9f9f9',
+                  borderRadius: 8,
+                  paddingHorizontal: 12
+                }
+              ]}
+              placeholder={t('playerClubPlaceholder')}
+              placeholderTextColor="#999"
+              value={editClub}
+              onChangeText={setEditClub}
+              maxLength={15}
+            />
+
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={{ marginBottom: 22, maxHeight: 42 }}
+              contentContainerStyle={{ alignItems: 'center' }}
+            >
+              <TouchableOpacity
+                style={[styles.smallTag, editClub.trim() === '' && { backgroundColor: '#1A73E8', borderColor: '#1A73E8' }]}
+                onPress={() => setEditClub('')}
+              >
+                <Text style={{ fontSize: 12, fontWeight: 'bold', color: editClub.trim() === '' ? '#fff' : '#333' }}>
+                  {t('defaultClub')}
+                </Text>
+              </TouchableOpacity>
+              {clubs
+                .filter((c) => c !== DEFAULT_CLUB_KEY)
+                .map((c) => {
+                  const isSelected = editClub.trim() === c;
+                  return (
+                    <TouchableOpacity
+                      key={`edit-club-${c}`}
+                      style={[styles.smallTag, isSelected && { backgroundColor: '#1A73E8', borderColor: '#1A73E8' }]}
+                      onPress={() => setEditClub(c)}
+                    >
+                      <Text style={{ fontSize: 12, fontWeight: 'bold', color: isSelected ? '#fff' : '#333' }}>{c}</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+            </ScrollView>
+
+            <View style={{ flexDirection: 'row', gap: 12 }}>
+              <TouchableOpacity
+                style={[
+                  styles.actionBtn,
+                  { backgroundColor: '#ccc', padding: 13, borderRadius: 8, flex: 1, alignItems: 'center' }
+                ]}
+                onPress={() => setEditingPlayer(null)}
+              >
+                <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('cancel')}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.actionBtn,
+                  { backgroundColor: '#1A73E8', padding: 13, borderRadius: 8, flex: 1, alignItems: 'center' }
+                ]}
+                onPress={handleSaveEditPlayer}
+              >
+                <Text style={{ color: '#fff', fontWeight: 'bold' }}>{t('saveChanges')}</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
 
       <Modal visible={isExportModal} transparent animationType="fade">
         <View style={styles.modalBg}>
@@ -2327,16 +2873,25 @@ function PlayerManagerScreen({ setScreen }) {
   );
 }
 
+// Part 7. 전체 대회 공용 선수 관리 DB 화면 끝까지
+
+
+
+// Part 8. 토너먼트(본선) 편성 및 실시간 대진표
+// 주요 내용: 개별 경기 카드(TournamentMatchCard)  운영자 설정 뷰: 그룹 추가/삭제, 리그전 순위 자동 연동(handleImportLeague), 인원·부전승 계산, 시드 수동 배정, 대진표 생성(startTournament) 실시간 대진표 보드: 승자 선택 및 상위 라운드 진출·번복 경고(selectWinner), 전체 대진표 이미지 캡처/인쇄, 1:1 개별 경기 기록지 이미지 저장(singleScorecardRef)
+
+
+
 // ==========================================
-// 🏆 토너먼트 (운영자: 편성/승자입력, 일반유저: 실시간 대진표 관전)
+// 🏆 토너먼트 (운영자: 편성/승자입력, 진행자: 승자입력/수정, 일반유저: 실시간 대진표 관전)
 // ==========================================
-const TournamentMatchCard = React.memo(({ m, rIdx, mIdx, isFinal, isAdmin, onSelect }) => {
+const TournamentMatchCard = React.memo(({ m, rIdx, mIdx, isFinal, canScore, onSelect }) => {
   const { t } = useContext(TranslationContext);
   if (!m || (m.p1 === 'BYE' && m.p2 === 'BYE')) return <View style={[styles.matchWrapper, { opacity: 0 }]} />;
 
   const p1Display = m.p1 === 'WAITING' ? t('waiting') : m.p1 === 'BYE' ? t('bye') : m.p1;
   const p2Display = m.p2 === 'WAITING' ? t('waiting') : m.p2 === 'BYE' ? t('bye') : m.p2;
-  const isDisabled = !isAdmin || m.p1 === 'WAITING' || m.p2 === 'WAITING' || m.p1 === 'BYE' || m.p2 === 'BYE';
+  const isDisabled = !canScore || m.p1 === 'WAITING' || m.p2 === 'WAITING' || m.p1 === 'BYE' || m.p2 === 'BYE';
 
   return (
     <View style={styles.matchWrapper}>
@@ -2364,7 +2919,7 @@ const TournamentMatchCard = React.memo(({ m, rIdx, mIdx, isFinal, isAdmin, onSel
 
 function TournamentScreen({ setScreen }) {
   const { t } = useContext(TranslationContext);
-  const { isAdmin } = useContext(AuthContext);
+  const { isAdmin, isScorer, canScore } = useContext(AuthContext);
   const {
     globalPlayers,
     leagueSessions,
@@ -2393,7 +2948,7 @@ function TournamentScreen({ setScreen }) {
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0];
 
   const updateActiveSession = (newProps) => {
-    if (!isAdmin || !activeSession) return;
+    if (!canScore || !activeSession) return;
     const updated = sessions.map((s) => (s.id === activeSession.id ? { ...s, ...newProps } : s));
     setSessions(updated);
   };
@@ -2456,7 +3011,7 @@ function TournamentScreen({ setScreen }) {
     }
   };
 
-  // 현재 대회의 실시간 리그전 순위를 직접 연동
+  // 현재 대회의 실시간 리그전 순위를 직접 연동 (운영자 전용)
   const handleImportLeague = () => {
     if (!isAdmin) return;
     let extracted = [];
@@ -2622,8 +3177,9 @@ function TournamentScreen({ setScreen }) {
     updateActiveSession({ size: bracketSize, entryList, rounds: initialRounds, isActive: true });
   };
 
+  // 승자 선택 및 수정 (최고 관리자·운영자·진행자 가능)
   const selectWinner = (name) => {
-    if (!isAdmin || !selectedMatch || !name || name === 'WAITING' || name === 'BYE') return;
+    if (!canScore || !selectedMatch || !name || name === 'WAITING' || name === 'BYE') return;
     let newRounds = JSON.parse(JSON.stringify(activeSession.rounds));
     const { rIdx, mIdx } = selectedMatch;
     const oldWinner = newRounds[rIdx][mIdx].winner;
@@ -2809,7 +3365,7 @@ function TournamentScreen({ setScreen }) {
 
   const hasActiveBracket = activeSession?.isActive && activeSession?.rounds && activeSession.rounds.length > 0;
 
-  // 일반 관전자는 항상 대진표 보드 뷰로 진입
+  // 진행자(!isAdmin) 및 일반 관전자는 설정 화면 없이 대진표 보드 뷰로만 진입
   if (hasActiveBracket || !isAdmin) {
     const rounds = activeSession?.rounds || [];
 
@@ -2826,7 +3382,8 @@ function TournamentScreen({ setScreen }) {
             </TouchableOpacity>
           )}
           <Text style={styles.headerTitle}>
-            {t('bracketBoard', { groupName: activeSession?.name || '' })} {!isAdmin && '(관전)'}
+            {t('bracketBoard', { groupName: activeSession?.name || '' })}{' '}
+            {isScorer ? '(진행자)' : !isAdmin ? '(관전)' : ''}
           </Text>
           {isAdmin ? (
             <TouchableOpacity onPress={resetTournament}>
@@ -2892,9 +3449,9 @@ function TournamentScreen({ setScreen }) {
                                 rIdx={rIdx}
                                 mIdx={mIdx}
                                 isFinal={isFinal}
-                                isAdmin={isAdmin}
+                                canScore={canScore}
                                 onSelect={(r, mId, p1, p2) => {
-                                  if (!isAdmin) return;
+                                  if (!canScore) return;
                                   setSelectedMatch({ rIdx: r, mIdx: mId, p1, p2 });
                                   setModalVisible(true);
                                 }}
@@ -2967,7 +3524,7 @@ function TournamentScreen({ setScreen }) {
           </View>
         </Modal>
 
-        {isAdmin && (
+        {canScore && (
           <Modal visible={modalVisible} transparent animationType="fade">
             <View style={styles.modalBg}>
               <View style={styles.modalBox}>
@@ -3376,10 +3933,19 @@ function TournamentScreen({ setScreen }) {
   );
 }
 
+// Part 8. 토너먼트(본선) 편성 및 실시간 대진표 끝까지
+
+
+
+// Part 9. 리그전(조별 예선) 편성 및 실시간 현황판
+// 주요 내용: 경기별 점수 입력 카드(LeagueMatchCard)  운영자 조 편성 뷰: 조 추가/삭제, 공용 DB에서 선수 선택, 연속 경기 최소화 및 공정 심판 배정 스케줄러(createMatches), 순위 기준 설정, 명단 템플릿 저장/불러오기  실시간 현황판 보드: 교차 대진 현황판 표(renderGridBoard), 상세 순위표 및 동률 순위 수동 결정 모달(isTieBreakerModal), 전체 조 상위권 요약 모달(isSummaryModal), 현황판/순위표/모아찍기·개별 심판 기록지 이미지 저장
+
+
+
 // ==========================================
 // 🔄 리그전 매치 카드 & 실시간 보드
 // ==========================================
-const LeagueMatchCard = React.memo(({ matchInfo, idx, updateScore, isColorMode, isAdmin }) => {
+const LeagueMatchCard = React.memo(({ matchInfo, idx, updateScore, isColorMode, canScore }) => {
   const { t } = useContext(TranslationContext);
   const [localS1, setLocalS1] = useState(matchInfo.s1);
   const [localS2, setLocalS2] = useState(matchInfo.s2);
@@ -3390,7 +3956,7 @@ const LeagueMatchCard = React.memo(({ matchInfo, idx, updateScore, isColorMode, 
   }, [matchInfo.s1, matchInfo.s2]);
 
   const handleBlur1 = () => {
-    if (!isAdmin) return;
+    if (!canScore) return;
     let val1 = localS1;
     let val2 = localS2;
     if (val1 === '' && val2 !== '') {
@@ -3400,7 +3966,7 @@ const LeagueMatchCard = React.memo(({ matchInfo, idx, updateScore, isColorMode, 
     updateScore(matchInfo.id, val1, val2);
   };
   const handleBlur2 = () => {
-    if (!isAdmin) return;
+    if (!canScore) return;
     let val1 = localS1;
     let val2 = localS2;
     if (val2 === '' && val1 !== '') {
@@ -3411,7 +3977,7 @@ const LeagueMatchCard = React.memo(({ matchInfo, idx, updateScore, isColorMode, 
   };
 
   const adjustScore = (player, delta) => {
-    if (!isAdmin) return;
+    if (!canScore) return;
     if (player === 1) {
       const current = parseInt(localS1 || '0', 10);
       const next = Math.max(0, current + delta).toString();
@@ -3444,7 +4010,7 @@ const LeagueMatchCard = React.memo(({ matchInfo, idx, updateScore, isColorMode, 
 
         <View style={{ flexDirection: 'row', alignItems: 'center', flexShrink: 0 }}>
           <View style={styles.scoreControl}>
-            {isAdmin && (
+            {canScore && (
               <TouchableOpacity style={styles.scoreBtn} onPress={() => adjustScore(1, -1)}>
                 <Text style={styles.scoreBtnText}>-</Text>
               </TouchableOpacity>
@@ -3452,23 +4018,23 @@ const LeagueMatchCard = React.memo(({ matchInfo, idx, updateScore, isColorMode, 
             <TextInput
               style={[
                 styles.scoreInput,
-                !isAdmin && { borderBottomWidth: 0, backgroundColor: '#f5f5f5', borderRadius: 6, paddingVertical: 4 }
+                !canScore && { borderBottomWidth: 0, backgroundColor: '#f5f5f5', borderRadius: 6, paddingVertical: 4 }
               ]}
               keyboardType="numeric"
               maxLength={3}
               placeholder="0"
               placeholderTextColor="#ccc"
-              editable={isAdmin}
+              editable={canScore}
               value={localS1}
               onChangeText={(v) => {
-                if (!isAdmin) return;
+                if (!canScore) return;
                 const cleaned = v.replace(/[^0-9]/g, '');
                 setLocalS1(cleaned);
                 updateScore(matchInfo.id, cleaned, localS2);
               }}
               onBlur={handleBlur1}
             />
-            {isAdmin && (
+            {canScore && (
               <TouchableOpacity
                 style={[styles.scoreBtn, { backgroundColor: '#eef2f6', borderColor: '#1A73E8' }]}
                 onPress={() => adjustScore(1, 1)}
@@ -3481,7 +4047,7 @@ const LeagueMatchCard = React.memo(({ matchInfo, idx, updateScore, isColorMode, 
           <Text style={{ marginHorizontal: 6, color: '#888', fontWeight: 'bold' }}>:</Text>
 
           <View style={styles.scoreControl}>
-            {isAdmin && (
+            {canScore && (
               <TouchableOpacity style={styles.scoreBtn} onPress={() => adjustScore(2, -1)}>
                 <Text style={styles.scoreBtnText}>-</Text>
               </TouchableOpacity>
@@ -3489,23 +4055,23 @@ const LeagueMatchCard = React.memo(({ matchInfo, idx, updateScore, isColorMode, 
             <TextInput
               style={[
                 styles.scoreInput,
-                !isAdmin && { borderBottomWidth: 0, backgroundColor: '#f5f5f5', borderRadius: 6, paddingVertical: 4 }
+                !canScore && { borderBottomWidth: 0, backgroundColor: '#f5f5f5', borderRadius: 6, paddingVertical: 4 }
               ]}
               keyboardType="numeric"
               maxLength={3}
               placeholder="0"
               placeholderTextColor="#ccc"
-              editable={isAdmin}
+              editable={canScore}
               value={localS2}
               onChangeText={(v) => {
-                if (!isAdmin) return;
+                if (!canScore) return;
                 const cleaned = v.replace(/[^0-9]/g, '');
                 setLocalS2(cleaned);
                 updateScore(matchInfo.id, localS1, cleaned);
               }}
               onBlur={handleBlur2}
             />
-            {isAdmin && (
+            {canScore && (
               <TouchableOpacity
                 style={[styles.scoreBtn, { backgroundColor: '#eef2f6', borderColor: '#1A73E8' }]}
                 onPress={() => adjustScore(2, 1)}
@@ -3534,7 +4100,7 @@ const LeagueMatchCard = React.memo(({ matchInfo, idx, updateScore, isColorMode, 
 
 function LeagueScreen({ setScreen }) {
   const { t } = useContext(TranslationContext);
-  const { isAdmin } = useContext(AuthContext);
+  const { isAdmin, isScorer, canScore } = useContext(AuthContext);
   const {
     globalPlayers,
     leagueSessions: sessions,
@@ -3783,9 +4349,10 @@ function LeagueScreen({ setScreen }) {
     [standings]
   );
 
+  // 경기 점수 입력 및 수정 (최고 관리자·운영자·진행자 가능)
   const updateScore = useCallback(
     (mId, s1, s2) => {
-      if (!isAdmin || !activeSession) return;
+      if (!canScore || !activeSession) return;
       const updated = sessions.map((session) => {
         if (session.id === activeSession.id) {
           const newMatches = session.matches.map((m) => {
@@ -3800,7 +4367,7 @@ function LeagueScreen({ setScreen }) {
       });
       setSessions(updated);
     },
-    [isAdmin, activeSession, sessions, setSessions]
+    [canScore, activeSession, sessions, setSessions]
   );
 
   const updateTieBreaker = (playerName, priorityValue) => {
@@ -4061,7 +4628,7 @@ function LeagueScreen({ setScreen }) {
     );
   }, [leaguePlayers, matchMap, standings, t, isColorMode, matchSequenceText, activeSession?.name]);
 
-  // 실시간 보드 화면 (운영자 경기 진행 중 OR 일반 관전자)
+  // 실시간 보드 화면 (운영자 경기 진행 중 OR 진행자 OR 일반 관전자)
   if ((isMatchActive && matches.length > 0) || !isAdmin) {
     return (
       <View style={styles.screenContainer}>
@@ -4076,9 +4643,10 @@ function LeagueScreen({ setScreen }) {
             </TouchableOpacity>
           )}
           <Text style={styles.headerTitle}>
-            {t('prelimBoard', { groupName: activeSession?.name || '' })} {!isAdmin && '(관전)'}
+            {t('prelimBoard', { groupName: activeSession?.name || '' })}{' '}
+            {isScorer ? '(진행자)' : !isAdmin ? '(관전)' : ''}
           </Text>
-          {isAdmin ? (
+          {canScore ? (
             <TouchableOpacity onPress={handleSaveProgress}>
               <Text style={[styles.backBtn, { color: '#34A853' }]}>{t('saveProgress')}</Text>
             </TouchableOpacity>
@@ -4087,7 +4655,7 @@ function LeagueScreen({ setScreen }) {
           )}
         </View>
 
-        {/* 상단 조 탭 (관전자도 모든 조 전환 가능) */}
+        {/* 상단 조 탭 (진행자·관전자도 모든 조 전환 가능) */}
         <View style={styles.sessionTabContainer}>
           <ScrollView
             horizontal
@@ -4183,7 +4751,7 @@ function LeagueScreen({ setScreen }) {
               <View
                 style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}
               >
-                <Text style={styles.sectionTitle}>{isAdmin ? t('scoreBoard') : t('spectatorScoreBoard')}</Text>
+                <Text style={styles.sectionTitle}>{canScore ? t('scoreBoard') : t('spectatorScoreBoard')}</Text>
                 <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                   <TouchableOpacity
                     onPress={() => setIsColorMode(!isColorMode)}
@@ -4227,7 +4795,7 @@ function LeagueScreen({ setScreen }) {
                   idx={m.orgIdx}
                   updateScore={updateScore}
                   isColorMode={isColorMode}
-                  isAdmin={isAdmin}
+                  canScore={canScore}
                 />
               ))}
             </View>
@@ -4894,6 +5462,14 @@ function LeagueScreen({ setScreen }) {
   );
 }
 
+// Part 9. 리그전(조별 예선) 편성 및 실시간 현황판 끝까지
+
+
+
+// Part 10. 전체 UI 스타일시트
+// 주요 내용: 앱 전반의 레이아웃, 버튼, 입력창, 모달, 대진표 트리, 리그전 그리드 표 스타일 정의.
+
+
 // ==========================================
 // 🎨 스타일 시트
 // ==========================================
@@ -5180,6 +5756,8 @@ const styles = StyleSheet.create({
   },
   playerListName: { fontSize: 16, fontWeight: 'bold', color: '#333' },
   playerListSub: { fontSize: 12, color: '#666', marginTop: 4 },
+  playerItemActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  playerEditBtn: { padding: 10, backgroundColor: '#E8F0FE', borderRadius: 8 },
   playerDeleteBtn: { padding: 10, backgroundColor: '#fdeeea', borderRadius: 8 },
   sessionTabContainer: { backgroundColor: '#fff', paddingVertical: 10, borderBottomWidth: 1, borderColor: '#ddd' },
   sessionTab: {
@@ -5248,3 +5826,5 @@ const styles = StyleSheet.create({
   },
   actionBtn3Text: { color: '#fff', fontWeight: 'bold', fontSize: 13 }
 });
+
+// Part 10. 전체 UI 스타일시트 끝까지
