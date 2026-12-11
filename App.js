@@ -156,12 +156,14 @@ function serializeTourneySessionsForFirestore(sessions) {
   if (!Array.isArray(sessions)) return [];
   return sessions.map((s) => {
     const roundsArr = deserializeRoundsFromFirestore(s.rounds, s.roundsMap);
+    const hasRounds = roundsArr.length > 0;
     const { rounds, ...rest } = s;
     return {
       ...rest,
       roundsMap: serializeRoundsForFirestore(roundsArr),
-      isCreated: Boolean(roundsArr.length > 0),
-      isActive: roundsArr.length > 0 ? true : Boolean(s.isActive)
+      isCreated: hasRounds,
+      isActive: hasRounds ? true : Boolean(s.isActive),
+      isLocked: hasRounds ? true : Boolean(s.isLocked)
     };
   });
 }
@@ -170,10 +172,12 @@ function deserializeTourneySessionsFromFirestore(rawSessions) {
   if (!Array.isArray(rawSessions)) return [];
   return rawSessions.map((s) => {
     const roundsArr = deserializeRoundsFromFirestore(s.rounds, s.roundsMap);
+    const hasRounds = roundsArr.length > 0;
     return {
       ...s,
       rounds: roundsArr,
-      isActive: roundsArr.length > 0 ? true : Boolean(s.isActive)
+      isActive: hasRounds ? true : Boolean(s.isActive),
+      isLocked: hasRounds ? true : Boolean(s.isLocked)
     };
   });
 }
@@ -300,7 +304,6 @@ function getStandardBracketOrder(size) {
 }
 
 // Part 2. 공통 유틸리티 및 순위·대진 알고리즘 끝까지
-
 
 
 
@@ -1229,46 +1232,48 @@ export default function App() {
     [t]
   );
 
-  // 4-B. 최초 접속·인증 완료·탭 복귀(pageshow/visibilitychange/focus/online)·재접속 시 최신 서버 정보 자동 반영
+// 4-B. 최초 접속·인증 완료·탭 복귀(pageshow/visibilitychange/online)·재접속 시 최신 서버 정보 자동 반영 (중복 호출 방지 디바운스 포함)
+  const lastSyncTimeRef = useRef(0);
+
   useEffect(() => {
     let cancelled = false;
 
-    const runFreshSync = async () => {
+    const runFreshSync = async (force = false) => {
       if (cancelled) return;
+      const now = Date.now();
+      if (!force && now - lastSyncTimeRef.current < 3000) return;
+      lastSyncTimeRef.current = now;
+
       await syncGlobalPlayersFromServer();
       if (!cancelled && activeTourneyId) {
         await syncActiveTourneyFromServer(activeTourneyId);
       }
     };
 
-    runFreshSync();
+    runFreshSync(true);
     if (typeof auth.authStateReady === 'function') {
       auth
         .authStateReady()
         .then(() => {
-          if (!cancelled) runFreshSync();
+          if (!cancelled) runFreshSync(true);
         })
         .catch(() => {});
     }
 
     const handleVisibilityChange = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        runFreshSync();
+        runFreshSync(false);
       }
     };
     const handlePageShow = () => {
-      runFreshSync();
-    };
-    const handleFocus = () => {
-      runFreshSync();
+      runFreshSync(false);
     };
     const handleOnline = () => {
-      runFreshSync();
+      runFreshSync(true);
     };
 
     if (Platform.OS === 'web' && typeof window !== 'undefined') {
       window.addEventListener('pageshow', handlePageShow);
-      window.addEventListener('focus', handleFocus);
       window.addEventListener('online', handleOnline);
       if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -1277,7 +1282,7 @@ export default function App() {
 
     const appStateSub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
-        runFreshSync();
+        runFreshSync(false);
       }
     });
 
@@ -1285,7 +1290,6 @@ export default function App() {
       cancelled = true;
       if (Platform.OS === 'web' && typeof window !== 'undefined') {
         window.removeEventListener('pageshow', handlePageShow);
-        window.removeEventListener('focus', handleFocus);
         window.removeEventListener('online', handleOnline);
         if (typeof document !== 'undefined') {
           document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -2056,20 +2060,23 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
     }
   };
 
-  const handleDeleteTournament = (item) => {
+const handleDeleteTournament = (item) => {
     if (!isSuperAdmin) return;
     const doDelete = async () => {
       try {
-        const bracketsSnap = await getDocs(collection(db, 'tournaments', item.id, 'brackets')).catch(() => null);
-        if (bracketsSnap && !bracketsSnap.empty) {
-          await Promise.all(
-            bracketsSnap.docs.map((bDoc) =>
-              deleteDoc(doc(db, 'tournaments', item.id, 'brackets', bDoc.id)).catch(() => {})
-            )
-          );
-        }
         await deleteDoc(doc(db, 'tournaments', item.id));
         setTournaments((prev) => prev.filter((tItem) => tItem.id !== item.id));
+
+        // 하위 brackets 서브컬렉션 비동기 정리
+        getDocs(collection(db, 'tournaments', item.id, 'brackets'))
+          .then((bracketsSnap) => {
+            if (bracketsSnap && !bracketsSnap.empty) {
+              bracketsSnap.docs.forEach((bDoc) => {
+                deleteDoc(doc(db, 'tournaments', item.id, 'brackets', bDoc.id)).catch(() => {});
+              });
+            }
+          })
+          .catch(() => {});
       } catch (e) {
         showNotice('오류', '대회 삭제에 실패했습니다.');
       }
@@ -2085,6 +2092,7 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
       ]);
     }
   };
+
 
   // 최고 관리자: 새 운영자 또는 진행자 계정 즉시 생성 및 권한 부여
   const handleCreateOperatorAccount = async () => {
@@ -3852,12 +3860,52 @@ function PlayerManagerScreen({ setScreen, backLabel }) {
 // Part 8. 토너먼트(본선 대진) 화면 (TournamentScreen)
 // 주요 내용: 다중 부서(통합부·상위부·하위부 및 사용자 추가 부서) 관리, 부서 삭제 시 Firestore 서브컬렉션(tournaments/{id}/brackets/{sessionId}) 정리, 리그전 예선 순위 자동 불러오기(스네이크 시드 분산), 수동 인원 및 시드 배정, 자동 부전승 처리 및 토너먼트 대진 트리 생성, 승자 선택·번복 및 다음 라운드 자동 진출, 1:1 경기 기록지 모달 및 전체 대진표 이미지 저장·인쇄, 대진표 잠금 보호(isLocked) 및 Firestore 중첩 배열 안전 직렬화(serializeRoundsForFirestore).
 
+const TournamentMatchCard = React.memo(({ m, rIdx, mIdx, isFinal, canScore, onSelect }) => {
+  const { t } = useContext(TranslationContext);
+  if (!m || (m.p1 === 'BYE' && m.p2 === 'BYE')) {
+    return <View style={[styles.matchWrapper, { opacity: 0 }]} />;
+  }
+
+  const p1Display = m.p1 === 'WAITING' ? t('waiting') : m.p1 === 'BYE' ? t('bye') : m.p1;
+  const p2Display = m.p2 === 'WAITING' ? t('waiting') : m.p2 === 'BYE' ? t('bye') : m.p2;
+  const isDisabled = !canScore || m.p1 === 'WAITING' || m.p2 === 'WAITING' || m.p1 === 'BYE' || m.p2 === 'BYE';
+
+  return (
+    <View style={styles.matchWrapper}>
+      <TouchableOpacity
+        style={[styles.treeMatchCard, m.winner && { borderColor: '#34A853' }]}
+        disabled={isDisabled}
+        onPress={() => onSelect(rIdx, mIdx, m)}
+      >
+        <View style={[styles.playerSlot, m.winner === m.p1 && styles.winnerSlot]}>
+          <Text
+            numberOfLines={1}
+            style={[styles.treePlayerText, m.winner === m.p1 && { color: '#fff', fontWeight: 'bold' }]}
+          >
+            {p1Display}
+          </Text>
+        </View>
+        <View style={styles.treeDivider} />
+        <View style={[styles.playerSlot, m.winner === m.p2 && styles.winnerSlot]}>
+          <Text
+            numberOfLines={1}
+            style={[styles.treePlayerText, m.winner === m.p2 && { color: '#fff', fontWeight: 'bold' }]}
+          >
+            {p2Display}
+          </Text>
+        </View>
+      </TouchableOpacity>
+      {!isFinal && <View style={styles.connectorLine} />}
+    </View>
+  );
+});
+
 // ==========================================
 // 🏆 화면 4: 토너먼트 (본선 대진)
 // ==========================================
 function TournamentScreen({ setScreen }) {
   const { t, locale } = useContext(TranslationContext);
-  const { isAdmin, canScore, activeTourneyId } = useContext(AuthContext);
+  const { isAdmin, isScorer, canScore, activeTourneyId } = useContext(AuthContext);
   const {
     globalPlayers,
     leagueSessions,
@@ -3868,25 +3916,22 @@ function TournamentScreen({ setScreen }) {
 
   const [activeSessionId, setActiveSessionId] = useState('t1');
   const [viewMode, setViewMode] = useState('auto'); // 'auto' | 'setup' | 'bracket'
-  const [isColorMode, setIsColorMode] = useState(true);
+  const [syncStatus, setSyncStatus] = useState('saved'); // 'saving' | 'saved' | 'error'
+  const [liveBracketDoc, setLiveBracketDoc] = useState(null);
 
   // 새 부서 추가 모달
   const [showAddDivModal, setShowAddDivModal] = useState(false);
   const [newDivName, setNewDivName] = useState('');
 
-  // 시드 선수 선택 모달
-  const [seedModalSlot, setSeedModalSlot] = useState(null);
-  const [seedSearch, setSeedSearch] = useState('');
-
-  // 1:1 경기 기록지 모달
+  // 승자 선택 및 1:1 기록지 모달
   const [selectedMatchInfo, setSelectedMatchInfo] = useState(null);
+  const [isTourneySaveModal, setIsTourneySaveModal] = useState(false);
 
   const bracketCaptureRef = useRef(null);
   const scorecardCaptureRef = useRef(null);
 
-  // 현재 활성 세션 보정
   const sessions = Array.isArray(tourneySessions) ? tourneySessions : [];
-  const activeSession = useMemo(() => {
+  const baseActiveSession = useMemo(() => {
     if (sessions.length === 0) return null;
     return sessions.find((s) => s.id === activeSessionId) || sessions[0];
   }, [sessions, activeSessionId]);
@@ -3897,16 +3942,57 @@ function TournamentScreen({ setScreen }) {
     }
   }, [sessions, activeSessionId]);
 
-  // 현재 세션의 라운드 배열 안전 역직렬화
-  const activeRounds = useMemo(() => {
-    if (!activeSession) return [];
-    return deserializeRoundsFromFirestore(activeSession.rounds, activeSession.roundsMap);
-  }, [activeSession]);
+  // 관전 화면 및 다중 기기 실시간 동기화를 위한 부서 서브컬렉션 구독 (tournaments/{id}/brackets/{divisionKey})
+  useEffect(() => {
+    if (!activeTourneyId || !baseActiveSession?.name) {
+      setLiveBracketDoc(null);
+      return;
+    }
+    const divisionKey = baseActiveSession.name;
+    const unsub = onSnapshot(
+      doc(db, 'tournaments', activeTourneyId, 'brackets', divisionKey),
+      (snap) => {
+        if (snap.exists()) {
+          setLiveBracketDoc(snap.data());
+        } else {
+          setLiveBracketDoc(null);
+        }
+      },
+      () => {
+        setLiveBracketDoc(null);
+      }
+    );
+    return () => unsub();
+  }, [activeTourneyId, baseActiveSession?.name]);
 
+  // 메인 문서(tourneySessions)와 서브컬렉션(brackets/{division}) 병합하여 최신 라운드 보장
+  const activeSession = useMemo(() => {
+    if (!baseActiveSession) return null;
+    const baseRounds = deserializeRoundsFromFirestore(baseActiveSession.rounds, baseActiveSession.roundsMap);
+    if (liveBracketDoc && liveBracketDoc.division === baseActiveSession.name) {
+      const subRounds = deserializeRoundsFromFirestore(liveBracketDoc.rounds, liveBracketDoc.roundsMap);
+      if (subRounds.length > 0 && baseRounds.length === 0) {
+        return {
+          ...baseActiveSession,
+          size: liveBracketDoc.size || baseActiveSession.size,
+          entryList: Array.isArray(liveBracketDoc.entryList) ? liveBracketDoc.entryList : baseActiveSession.entryList,
+          rounds: subRounds,
+          isActive: true,
+          isLocked: true
+        };
+      }
+    }
+    return {
+      ...baseActiveSession,
+      rounds: baseRounds
+    };
+  }, [baseActiveSession, liveBracketDoc]);
+
+  const activeRounds = activeSession?.rounds || [];
   const hasBracket = activeRounds.length > 0;
-  const isLocked = Boolean(activeSession?.isLocked);
+  const isLocked = Boolean(activeSession?.isLocked || hasBracket);
 
-  // 실제 표시 화면 결정 (비관리자는 항상 대진표 화면, 관리자는 생성 여부에 따라 전환)
+  // 실제 표시 화면 결정 (비관리자 또는 대진표 생성 완료 시 기본적으로 대진표 화면 표시)
   const effectiveView = useMemo(() => {
     if (!isAdmin) return 'bracket';
     if (viewMode === 'setup') return 'setup';
@@ -3914,39 +4000,58 @@ function TournamentScreen({ setScreen }) {
     return hasBracket ? 'bracket' : 'setup';
   }, [isAdmin, viewMode, hasBracket]);
 
-  // 공용 선수 DB 정규화 이름 목록
   const allPlayerNames = useMemo(() => {
     return sortPlayers(globalPlayers || []).map((p) => (typeof p === 'string' ? p : p.name));
   }, [globalPlayers]);
 
-  // Firestore 부서별 스냅샷 서브컬렉션 동기화 헬퍼 (중첩 배열 방지: roundsMap 객체로 저장)
-  const syncBracketSubdocToFirestore = useCallback(
-    async (sessionObj) => {
-      if (!activeTourneyId || !sessionObj?.id) return;
+  // Firestore 이중 자동 저장 헬퍼 (tournaments/{id} + tournaments/{id}/brackets/{division})
+  const saveTournamentBracket = useCallback(
+    async (nextAllSessions, targetSession) => {
+      if (!canScore || !activeTourneyId || !targetSession) return;
+      setSyncStatus('saving');
       try {
-        const roundsArr = deserializeRoundsFromFirestore(sessionObj.rounds, sessionObj.roundsMap);
-        await setDoc(
-          doc(db, 'tournaments', activeTourneyId, 'brackets', sessionObj.id),
-          {
-            id: sessionObj.id,
-            name: sessionObj.name || '',
-            size: sessionObj.size || 4,
-            isLocked: Boolean(sessionObj.isLocked),
-            roundsMap: serializeRoundsForFirestore(roundsArr),
-            updatedAt: serverTimestamp()
-          },
-          { merge: true }
-        );
+        const division = targetSession.name;
+        const roundsArr = deserializeRoundsFromFirestore(targetSession.rounds, targetSession.roundsMap);
+        const hasRounds = roundsArr.length > 0;
+        const serializedSessions = serializeTourneySessionsForFirestore(nextAllSessions);
+
+        await Promise.all([
+          setDoc(
+            doc(db, 'tournaments', activeTourneyId),
+            {
+              tourneySessions: serializedSessions,
+              updatedAt: serverTimestamp()
+            },
+            { merge: true }
+          ),
+          setDoc(
+            doc(db, 'tournaments', activeTourneyId, 'brackets', division),
+            {
+              division,
+              sessionId: targetSession.id,
+              size: targetSession.size || 4,
+              entryList: targetSession.entryList || [],
+              roundsMap: serializeRoundsForFirestore(roundsArr),
+              isCreated: hasRounds,
+              isActive: hasRounds,
+              isLocked: hasRounds,
+              updatedAt: serverTimestamp()
+            },
+            { merge: true }
+          )
+        ]);
+        setSyncStatus('saved');
       } catch (e) {
-        console.warn('Bracket subdoc sync warning:', e?.message || e);
+        console.error('Tournament bracket auto-save error:', e);
+        setSyncStatus('error');
       }
     },
-    [activeTourneyId]
+    [canScore, activeTourneyId]
   );
 
-  // 특정 세션 필드 업데이트 헬퍼
+  // 특정 세션 업데이트 헬퍼
   const updateSingleTourneySession = useCallback(
-    (sessionId, updaterFn, alsoSyncSubdoc = false) => {
+    (sessionId, updaterFn, persistToSubdoc = true) => {
       let updatedTarget = null;
       const nextSessions = sessions.map((s) => {
         if (s.id !== sessionId) return s;
@@ -3955,19 +4060,26 @@ function TournamentScreen({ setScreen }) {
         return nextObj;
       });
       updateTourneySessions(nextSessions);
-      if (alsoSyncSubdoc && updatedTarget) {
-        syncBracketSubdocToFirestore(updatedTarget);
+      if (persistToSubdoc && updatedTarget) {
+        saveTournamentBracket(nextSessions, updatedTarget);
       }
     },
-    [sessions, updateTourneySessions, syncBracketSubdocToFirestore]
+    [sessions, updateTourneySessions, saveTournamentBracket]
   );
+
+  // 수동 동기화 확인 버튼
+  const handleManualSync = () => {
+    if (!activeSession) return;
+    saveTournamentBracket(sessions, activeSession);
+    showNotice(t('notice'), t('saveProgressMsg'));
+  };
 
   // 새 부서(토너먼트 탭) 추가
   const handleAddDivision = () => {
     if (!isAdmin) return;
     const trimmed = newDivName.trim();
     if (!trimmed) {
-      Alert.alert(t('notice'), t('enterName'));
+      showNotice(t('notice'), t('enterName'));
       return;
     }
     const newId = `t_${Date.now()}`;
@@ -3987,18 +4099,19 @@ function TournamentScreen({ setScreen }) {
       entryList: [],
       rounds: []
     };
-    updateTourneySessions([...sessions, newSession]);
+    const nextSessions = [...sessions, newSession];
+    updateTourneySessions(nextSessions);
     setActiveSessionId(newId);
     setViewMode('setup');
     setNewDivName('');
     setShowAddDivModal(false);
   };
 
-  // 부서 삭제 (Firestore 서브컬렉션 brackets/{sessionId} 정리 포함)
+  // 부서 삭제 (서브컬렉션 brackets/{division} 포함 정리)
   const handleDeleteDivision = (targetSession) => {
     if (!isAdmin || !targetSession || sessions.length <= 1) return;
-    if (targetSession.isLocked) {
-      Alert.alert(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
+    if (targetSession.isLocked || deserializeRoundsFromFirestore(targetSession.rounds, targetSession.roundsMap).length > 0) {
+      showNotice(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
       return;
     }
 
@@ -4008,12 +4121,8 @@ function TournamentScreen({ setScreen }) {
       if (activeSessionId === targetSession.id && remaining.length > 0) {
         setActiveSessionId(remaining[0].id);
       }
-      if (activeTourneyId) {
-        try {
-          await deleteDoc(doc(db, 'tournaments', activeTourneyId, 'brackets', targetSession.id));
-        } catch (e) {
-          console.warn('Subcollection bracket delete cleanup:', e?.message || e);
-        }
+      if (activeTourneyId && targetSession.name) {
+        deleteDoc(doc(db, 'tournaments', activeTourneyId, 'brackets', targetSession.name)).catch(() => {});
       }
     };
 
@@ -4033,7 +4142,7 @@ function TournamentScreen({ setScreen }) {
   const handleImportFromLeague = () => {
     if (!isAdmin || !activeSession) return;
     if (isLocked) {
-      Alert.alert(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
+      showNotice(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
       return;
     }
 
@@ -4062,12 +4171,10 @@ function TournamentScreen({ setScreen }) {
       }
     });
 
-    // 순위별 라운드-로빈(스네이크) 순서로 추출해 각 조 1위들을 상위 시드로 분산 배치
     const imported = [];
     const maxLen = groupRankedLists.reduce((acc, arr) => Math.max(acc, arr.length), 0);
     for (let rankIdx = 0; rankIdx < maxLen; rankIdx++) {
-      const orderedGroups =
-        rankIdx % 2 === 0 ? groupRankedLists : [...groupRankedLists].reverse();
+      const orderedGroups = rankIdx % 2 === 0 ? groupRankedLists : [...groupRankedLists].reverse();
       orderedGroups.forEach((grpArr) => {
         if (grpArr[rankIdx] && !imported.includes(grpArr[rankIdx])) {
           imported.push(grpArr[rankIdx]);
@@ -4076,11 +4183,11 @@ function TournamentScreen({ setScreen }) {
     }
 
     if (imported.length < 2) {
-      Alert.alert(t('notice'), t('noImportData'));
+      showNotice(t('notice'), t('noImportData'));
       return;
     }
     if (imported.length > 256) {
-      Alert.alert(t('notice'), t('maxPlayersReq'));
+      showNotice(t('notice'), t('maxPlayersReq'));
       return;
     }
 
@@ -4089,189 +4196,240 @@ function TournamentScreen({ setScreen }) {
       autoSeeds[String(idx + 1)] = name;
     });
 
-    updateSingleTourneySession(activeSession.id, {
-      importMode: true,
-      importedPlayers: imported,
-      numPlayers: String(imported.length),
-      numGroups: String(Math.max(1, groupRankedLists.length)),
-      seeds: autoSeeds
-    });
+    updateSingleTourneySession(
+      activeSession.id,
+      {
+        importMode: true,
+        importedPlayers: imported,
+        numPlayers: String(imported.length),
+        numGroups: String(Math.max(1, groupRankedLists.length)),
+        seeds: autoSeeds
+      },
+      false
+    );
 
-    Alert.alert(t('notice'), t('importSuccess', { count: imported.length }));
+    showNotice(t('notice'), t('importSuccess', { count: imported.length }));
   };
 
-  // 대진표 생성 실행
+  // 브래킷 크기 및 부전승 계산
+  const bracketSize = useMemo(() => {
+    const n = parseInt(activeSession?.numPlayers || '0', 10) || 0;
+    if (n <= 4) return 4;
+    if (n <= 8) return 8;
+    if (n <= 16) return 16;
+    if (n <= 32) return 32;
+    if (n <= 64) return 64;
+    if (n <= 128) return 128;
+    return 256;
+  }, [activeSession?.numPlayers]);
+
+  const numByes = useMemo(
+    () => Math.max(0, bracketSize - (parseInt(activeSession?.numPlayers || '0', 10) || 0)),
+    [bracketSize, activeSession?.numPlayers]
+  );
+
+  // 대진표 생성 실행 (생성 후 즉시 Firestore 자동 저장 + 잠금 보호)
   const handleGenerateBracket = () => {
     if (!isAdmin || !activeSession) return;
     if (isLocked) {
-      Alert.alert(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
+      showNotice(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
       return;
     }
 
-    const executeBuild = () => {
-      let participants = [];
-      if (activeSession.importMode && Array.isArray(activeSession.importedPlayers) && activeSession.importedPlayers.length >= 2) {
-        participants = [...activeSession.importedPlayers];
-      } else {
-        const count = parseInt(activeSession.numPlayers || '0', 10);
-        if (isNaN(count) || count < 2) {
-          Alert.alert(t('notice'), t('minPlayersReq'));
-          return;
-        }
-        if (count > 256) {
-          Alert.alert(t('notice'), t('maxPlayersReq'));
-          return;
-        }
-
-        const seedsObj = activeSession.seeds || {};
-        const seededList = [];
-        for (let i = 1; i <= count; i++) {
-          const picked = seedsObj[String(i)];
-          if (picked && !seededList.includes(picked)) {
-            seededList.push(picked);
-          }
-        }
-
-        const remainingPool = shuffleArray(
-          allPlayerNames.filter((name) => !seededList.includes(name))
-        );
-        participants = [...seededList];
-        let poolIdx = 0;
-        while (participants.length < count) {
-          if (poolIdx < remainingPool.length) {
-            participants.push(remainingPool[poolIdx++]);
-          } else {
-            participants.push(`선수${participants.length + 1}`);
-          }
-        }
-      }
-
-      if (participants.length < 2) {
-        Alert.alert(t('notice'), t('minPlayersReq'));
+    let participants = [];
+    if (
+      activeSession.importMode &&
+      Array.isArray(activeSession.importedPlayers) &&
+      activeSession.importedPlayers.length >= 2
+    ) {
+      participants = [...activeSession.importedPlayers];
+    } else {
+      const count = parseInt(activeSession.numPlayers || '0', 10);
+      if (isNaN(count) || count < 2) {
+        showNotice(t('notice'), t('minPlayersReq'));
         return;
       }
-      if (participants.length > 256) {
-        Alert.alert(t('notice'), t('maxPlayersReq'));
+      if (count > 256) {
+        showNotice(t('notice'), t('maxPlayersReq'));
         return;
       }
 
-      // 브래킷 크기 (2의 거듭제곱, 최소 2)
-      let bracketSize = 2;
-      while (bracketSize < participants.length) {
-        bracketSize *= 2;
+      const seedsObj = activeSession.seeds || {};
+      const seededList = [];
+      for (let i = 1; i <= count; i++) {
+        const picked = seedsObj[String(i)];
+        if (picked && picked !== 'UNSELECTED' && !seededList.includes(picked)) {
+          seededList.push(picked);
+        }
       }
 
-      // 표준 시드 순서로 슬롯 배치 (상위 시드 우선 부전승 배정)
-      const seedOrder = getStandardBracketOrder(bracketSize);
-      const slots = new Array(bracketSize).fill('BYE');
-      seedOrder.forEach((seedRank, slotIdx) => {
-        if (seedRank <= participants.length) {
-          slots[slotIdx] = participants[seedRank - 1];
+      const remainingPool = shuffleArray(allPlayerNames.filter((name) => !seededList.includes(name)));
+      participants = [...seededList];
+      let poolIdx = 0;
+      while (participants.length < count) {
+        if (poolIdx < remainingPool.length) {
+          participants.push(remainingPool[poolIdx++]);
         } else {
-          slots[slotIdx] = 'BYE';
+          participants.push(`선수${participants.length + 1}`);
         }
-      });
-
-      const totalRounds = Math.log2(bracketSize);
-      const rounds = [];
-
-      // 1라운드 생성
-      const round1 = [];
-      for (let i = 0; i < bracketSize; i += 2) {
-        const p1 = slots[i];
-        const p2 = slots[i + 1];
-        const isByeMatch = p1 === 'BYE' || p2 === 'BYE';
-        const autoWinner =
-          p1 === 'BYE' && p2 === 'BYE'
-            ? 'BYE'
-            : p1 === 'BYE'
-            ? p2
-            : p2 === 'BYE'
-            ? p1
-            : null;
-        const refCandidate =
-          participants[(i / 2 + 2) % participants.length] || participants[0] || '-';
-
-        round1.push({
-          id: `r0_m${i / 2}`,
-          roundIndex: 0,
-          matchIndex: i / 2,
-          p1,
-          p2,
-          winner: autoWinner,
-          isBye: isByeMatch,
-          ref: isByeMatch ? '-' : refCandidate
-        });
       }
-      rounds.push(round1);
+    }
 
-      // 2라운드 ~ 결승전 빈 슬롯 생성 및 1라운드 부전승 자동 진출
-      for (let r = 1; r < totalRounds; r++) {
-        const prevRound = rounds[r - 1];
-        const currMatches = [];
-        for (let m = 0; m < prevRound.length; m += 2) {
-          const leftWinner = prevRound[m]?.winner || null;
-          const rightWinner = prevRound[m + 1]?.winner || null;
-          const refCandidate =
-            participants[(m + r + 1) % participants.length] || participants[0] || '-';
-          currMatches.push({
-            id: `r${r}_m${m / 2}`,
-            roundIndex: r,
-            matchIndex: m / 2,
-            p1: leftWinner,
-            p2: rightWinner,
-            winner: null,
-            isBye: false,
-            ref: refCandidate
-          });
+    if (participants.length < 2) {
+      showNotice(t('notice'), t('minPlayersReq'));
+      return;
+    }
+
+    let targetSize = 2;
+    while (targetSize < participants.length) {
+      targetSize *= 2;
+    }
+
+    const seedOrder = getStandardBracketOrder(targetSize);
+    const entryList = new Array(targetSize).fill('BYE');
+    for (let i = 0; i < targetSize; i++) {
+      const seedIdx = seedOrder[i] - 1;
+      entryList[i] = seedIdx < participants.length ? participants[seedIdx] : 'BYE';
+    }
+
+    const initialRounds = [];
+    let currentRoundSize = targetSize;
+    while (currentRoundSize >= 2) {
+      const matchCount = currentRoundSize / 2;
+      const roundMatches = [];
+      for (let i = 0; i < matchCount; i++) {
+        if (currentRoundSize === targetSize) {
+          const p1 = entryList[i * 2] || 'BYE';
+          const p2 = entryList[i * 2 + 1] || 'BYE';
+          let winner = null;
+          if (p1 === 'BYE' && p2 === 'BYE') winner = 'BYE';
+          else if (p1 !== 'BYE' && p2 === 'BYE') winner = p1;
+          else if (p2 !== 'BYE' && p1 === 'BYE') winner = p2;
+          roundMatches.push({ id: `R${currentRoundSize}-M${i}`, p1, p2, winner });
+        } else {
+          roundMatches.push({ id: `R${currentRoundSize}-M${i}`, p1: 'WAITING', p2: 'WAITING', winner: null });
         }
-        rounds.push(currMatches);
       }
+      initialRounds.push(roundMatches);
+      currentRoundSize /= 2;
+    }
 
-      updateSingleTourneySession(
-        activeSession.id,
-        {
-          isActive: true,
-          size: bracketSize,
-          entryList: participants,
-          rounds
-        },
-        true
-      );
-      setViewMode('bracket');
+    // 1라운드 부전승 승자 자동 진출
+    if (initialRounds.length > 1) {
+      for (let i = 0; i < initialRounds[0].length; i++) {
+        if (initialRounds[0][i].winner) {
+          const nIdx = Math.floor(i / 2);
+          const nPos = i % 2 === 0 ? 'p1' : 'p2';
+          initialRounds[1][nIdx][nPos] = initialRounds[0][i].winner;
+        }
+      }
+    }
+
+    updateSingleTourneySession(
+      activeSession.id,
+      {
+        size: targetSize,
+        entryList,
+        rounds: initialRounds,
+        isActive: true,
+        isLocked: true
+      },
+      true
+    );
+    setViewMode('bracket');
+  };
+
+  // 승자 선택 및 번복 (최고 관리자·운영자·진행자 가능)
+  const handleSelectWinner = (winnerName) => {
+    if (!canScore || !selectedMatchInfo || !winnerName || winnerName === 'WAITING' || winnerName === 'BYE') return;
+    const newRounds = JSON.parse(JSON.stringify(activeRounds));
+    const { rIdx, mIdx } = selectedMatchInfo;
+    const oldWinner = newRounds[rIdx][mIdx].winner;
+
+    let isDownstreamPlayed = false;
+    if (oldWinner && oldWinner !== winnerName) {
+      let tempR = rIdx + 1;
+      let tempM = Math.floor(mIdx / 2);
+      while (tempR < newRounds.length) {
+        if (newRounds[tempR][tempM].winner === oldWinner) {
+          isDownstreamPlayed = true;
+          break;
+        }
+        tempM = Math.floor(tempM / 2);
+        tempR++;
+      }
+    }
+
+    const applyWin = () => {
+      const processWin = (currentName, currentRIdx, currentMIdx) => {
+        const prevWinner = newRounds[currentRIdx][currentMIdx].winner;
+        newRounds[currentRIdx][currentMIdx].winner = currentName;
+
+        if (prevWinner && prevWinner !== currentName) {
+          let tempR = currentRIdx + 1;
+          let tempM = Math.floor(currentMIdx / 2);
+          let tempPos = currentMIdx % 2 === 0 ? 'p1' : 'p2';
+          while (tempR < newRounds.length) {
+            if (newRounds[tempR][tempM][tempPos] === prevWinner) {
+              newRounds[tempR][tempM][tempPos] = 'WAITING';
+              if (newRounds[tempR][tempM].winner === prevWinner) {
+                newRounds[tempR][tempM].winner = null;
+              }
+              tempPos = tempM % 2 === 0 ? 'p1' : 'p2';
+              tempM = Math.floor(tempM / 2);
+              tempR++;
+            } else {
+              break;
+            }
+          }
+        }
+
+        if (currentRIdx + 1 < newRounds.length) {
+          const nIdx = Math.floor(currentMIdx / 2);
+          const nPos = currentMIdx % 2 === 0 ? 'p1' : 'p2';
+          newRounds[currentRIdx + 1][nIdx][nPos] = currentName;
+
+          const nextMatch = newRounds[currentRIdx + 1][nIdx];
+          if (nextMatch.p1 === 'BYE' && nextMatch.p2 !== 'BYE' && nextMatch.p2 !== 'WAITING') {
+            processWin(nextMatch.p2, currentRIdx + 1, nIdx);
+          } else if (nextMatch.p2 === 'BYE' && nextMatch.p1 !== 'BYE' && nextMatch.p1 !== 'WAITING') {
+            processWin(nextMatch.p1, currentRIdx + 1, nIdx);
+          }
+        }
+      };
+
+      processWin(winnerName, rIdx, mIdx);
+      updateSingleTourneySession(activeSession.id, { rounds: newRounds, isActive: true, isLocked: true }, true);
+      setSelectedMatchInfo(null);
     };
 
-    if (hasBracket) {
+    if (isDownstreamPlayed) {
       if (Platform.OS === 'web') {
-        if (window.confirm(`${t('matchWarningTitle')}\n${t('matchWarningDesc')}`)) {
-          executeBuild();
+        if (window.confirm('이미 상위 라운드가 진행 중입니다.\n승자를 번복하면 연관된 상위 라운드 결과가 초기화됩니다. 계속하시겠습니까?')) {
+          applyWin();
         }
       } else {
-        Alert.alert(t('matchWarningTitle'), t('matchWarningDesc'), [
+        Alert.alert('승자 번복 경고', '이미 상위 라운드가 진행 중입니다. 연관된 상위 라운드 결과가 초기화됩니다.', [
           { text: t('cancel'), style: 'cancel' },
-          { text: t('apply'), style: 'destructive', onPress: executeBuild }
+          { text: t('apply'), style: 'destructive', onPress: applyWin }
         ]);
       }
     } else {
-      executeBuild();
+      applyWin();
     }
   };
 
-  // 대진표 초기화
+  // 대진표 초기화 (운영자 전용 - 초기화 시에만 잠금 해제)
   const handleResetBracket = () => {
     if (!isAdmin || !activeSession) return;
-    if (isLocked) {
-      Alert.alert(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
-      return;
-    }
-    const doReset = async () => {
+    const doReset = () => {
       updateSingleTourneySession(
         activeSession.id,
         {
-          isActive: false,
           rounds: [],
-          roundsMap: {},
-          entryList: []
+          entryList: [],
+          isActive: false,
+          isLocked: false
         },
         true
       );
@@ -4290,897 +4448,614 @@ function TournamentScreen({ setScreen }) {
     }
   };
 
-  // 대진표 잠금 토글
-  const handleToggleLock = () => {
-    if (!isAdmin || !activeSession) return;
-    const nextLocked = !isLocked;
-    updateSingleTourneySession(
-      activeSession.id,
-      { isLocked: nextLocked },
-      true
-    );
-  };
-
-  // 승자 선택 및 다음 라운드 진출 (번복 시 하위 라운드 연쇄 초기화)
-  const handleSelectWinner = (roundIdx, matchIdx, chosenPlayer) => {
-    if (!canScore || !activeSession || isLocked) return;
-    if (!chosenPlayer || chosenPlayer === 'BYE') return;
-
-    const clonedRounds = activeRounds.map((rArr) => rArr.map((m) => ({ ...m })));
-    const match = clonedRounds[roundIdx]?.[matchIdx];
-    if (!match || !match.p1 || !match.p2 || match.p1 === 'BYE' || match.p2 === 'BYE') return;
-
-    const prevWinner = match.winner;
-    const nextWinner = prevWinner === chosenPlayer ? null : chosenPlayer;
-    match.winner = nextWinner;
-
-    // 다음 라운드 슬롯 갱신
-    let currR = roundIdx;
-    let currM = matchIdx;
-    let propagatedPlayer = nextWinner;
-
-    while (currR + 1 < clonedRounds.length) {
-      const nextRoundIdx = currR + 1;
-      const nextMatchIdx = Math.floor(currM / 2);
-      const isTopSlot = currM % 2 === 0;
-      const nextMatch = clonedRounds[nextRoundIdx]?.[nextMatchIdx];
-      if (!nextMatch) break;
-
-      const oldSlotPlayer = isTopSlot ? nextMatch.p1 : nextMatch.p2;
-      if (isTopSlot) {
-        nextMatch.p1 = propagatedPlayer;
-      } else {
-        nextMatch.p2 = propagatedPlayer;
-      }
-
-      // 기존 진출자가 바뀌었거나 취소되었으면 이후 라운드 승자도 연쇄 초기화
-      if (oldSlotPlayer !== propagatedPlayer && nextMatch.winner) {
-        nextMatch.winner = null;
-      }
-
-      currR = nextRoundIdx;
-      currM = nextMatchIdx;
-      propagatedPlayer = nextMatch.winner;
-    }
-
-    updateSingleTourneySession(
-      activeSession.id,
-      { rounds: clonedRounds },
-      true
-    );
-  };
-
-  // 이미지 캡처 및 갤러리/웹 다운로드 저장
-  const handleSaveViewImage = async (targetRef, fileNamePrefix) => {
+  // 이미지 저장
+  const captureAndSaveImage = async (targetRef, isLarge = false) => {
     try {
+      if (!targetRef?.current) return;
+      Keyboard.dismiss();
+      const localUri = await captureRef(targetRef, { format: 'png', quality: isLarge ? 0.5 : 0.85 });
       if (Platform.OS === 'web') {
-        const uri = await captureRef(targetRef, { format: 'png', quality: 1 });
         const link = document.createElement('a');
-        link.href = uri;
-        link.download = `${fileNamePrefix}_${Date.now()}.png`;
+        link.href = localUri;
+        link.download = `토너먼트_${activeSession?.name || '대진표'}_${Date.now()}.png`;
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
+      } else {
+        const { status } = await MediaLibrary.requestPermissionsAsync(true);
+        if (status !== 'granted') {
+          Alert.alert(t('needPermission'), t('permissionDesc'));
+          return;
+        }
+        await MediaLibrary.saveToLibraryAsync(localUri);
         Alert.alert(t('saveSuccess'), t('saveImageSuccess'));
-        return;
       }
-
-      const { status } = await MediaLibrary.requestPermissionsAsync();
-      if (status !== 'granted') {
-        Alert.alert(t('needPermission'), t('permissionDesc'));
-        return;
-      }
-      const uri = await captureRef(targetRef, { format: 'png', quality: 1 });
-      await MediaLibrary.saveToLibraryAsync(uri);
-      Alert.alert(t('saveSuccess'), t('saveImageSuccess'));
     } catch (e) {
-      console.error('Capture error:', e);
-      Alert.alert(t('error'), t('saveFailed'));
+      showNotice(t('error'), t('saveFailed'));
     }
   };
 
-  // 최종 결과 텍스트 공유/복사
-  const handleShareTournamentSummary = async () => {
-    if (!activeSession || activeRounds.length === 0) {
-      Alert.alert(t('notice'), t('notFinished'));
+  // 최종 결과 공유
+  const handleShareTourneyResults = async () => {
+    if (!hasBracket) return;
+    const finalRound = activeRounds[activeRounds.length - 1];
+    const semiRound = activeRounds.length > 1 ? activeRounds[activeRounds.length - 2] : null;
+    if (!finalRound?.[0]?.winner) {
+      showNotice(t('notice'), t('notFinished'));
       return;
     }
-    const finalMatch = activeRounds[activeRounds.length - 1]?.[0];
-    if (!finalMatch || !finalMatch.winner) {
-      Alert.alert(t('notice'), t('notFinished'));
-      return;
-    }
-
-    const winner = finalMatch.winner;
-    const runnerUp = finalMatch.p1 === winner ? finalMatch.p2 : finalMatch.p1;
-    let thirds = t('none');
-
-    if (activeRounds.length >= 2) {
-      const semiMatches = activeRounds[activeRounds.length - 2] || [];
-      const semiLosers = semiMatches
-        .map((m) => {
-          if (!m.winner) return null;
+    const winner = finalRound[0].winner;
+    const runnerUp = finalRound[0].p1 === winner ? finalRound[0].p2 : finalRound[0].p1;
+    const thirds = [];
+    if (semiRound) {
+      semiRound.forEach((m) => {
+        if (m?.winner) {
           const loser = m.p1 === m.winner ? m.p2 : m.p1;
-          return loser && loser !== 'BYE' ? loser : null;
-        })
-        .filter(Boolean);
-      if (semiLosers.length > 0) {
-        thirds = semiLosers.join(', ');
-      }
+          if (loser && loser !== 'WAITING' && loser !== 'BYE') thirds.push(loser);
+        }
+      });
     }
-
-    const summaryText = t('tourneyResultText', {
-      groupName: activeSession.name,
+    const msg = t('tourneyResultText', {
+      groupName: activeSession?.name || '',
       winner,
-      runnerUp: runnerUp || '-',
-      thirds
+      runnerUp,
+      thirds: thirds.join(', ') || t('none')
     });
 
-    if (Platform.OS === 'web') {
-      try {
-        if (navigator?.clipboard?.writeText) {
-          await navigator.clipboard.writeText(summaryText);
-        }
-        Alert.alert(t('exportSuccess'), summaryText);
-      } catch (e) {
-        Alert.alert(activeSession.name, summaryText);
-      }
+    if (Platform.OS === 'web' && !navigator.share) {
+      navigator.clipboard?.writeText(msg);
+      showNotice(t('notice'), '최종 결과가 클립보드에 복사되었습니다.');
     } else {
       try {
-        await Share.share({ message: summaryText });
+        await Share.share({ message: msg });
       } catch (e) {}
     }
   };
 
-  const getRoundLabel = (roundIdx, totalRounds) => {
-    const remaining = Math.pow(2, totalRounds - roundIdx);
-    if (remaining === 2) return t('finals');
-    return t('roundOf', { size: remaining });
-  };
-
-  if (!activeSession) {
+  // ==========================================
+  // 1) 대진표 실시간 보드 화면 (관전자·진행자·생성 완료된 운영자)
+  // ==========================================
+  if (effectiveView === 'bracket') {
     return (
       <View style={styles.screenContainer}>
-        <View style={styles.header}>
-          <TouchableOpacity onPress={() => setScreen('Home')}>
-            <Text style={styles.backBtn}>{t('backToMain')}</Text>
-          </TouchableOpacity>
-          <Text style={styles.headerTitle}>{t('tournamentBtn')}</Text>
-          <View style={{ width: 50 }} />
+        <View style={[styles.header, { flexWrap: 'wrap', gap: 6 }]}>
+          {isAdmin ? (
+            <TouchableOpacity onPress={() => setViewMode('setup')}>
+              <Text style={styles.backBtn}>{t('backToSetup')}</Text>
+            </TouchableOpacity>
+          ) : (
+            <TouchableOpacity onPress={() => setScreen('Home')}>
+              <Text style={styles.backBtn}>{t('backToMain')}</Text>
+            </TouchableOpacity>
+          )}
+
+          <Text style={[styles.headerTitle, { flexShrink: 1 }]} numberOfLines={1}>
+            {t('bracketBoard', { groupName: activeSession?.name || '' })}{' '}
+            {isScorer ? '(진행자)' : !isAdmin ? '(관전)' : ''}
+          </Text>
+
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            {canScore && (
+              <TouchableOpacity
+                onPress={handleManualSync}
+                style={{
+                  paddingVertical: 5,
+                  paddingHorizontal: 9,
+                  borderRadius: 12,
+                  backgroundColor: syncStatus === 'error' ? '#fdeeea' : '#EAF3DE',
+                  borderWidth: 1,
+                  borderColor: syncStatus === 'error' ? '#EA4335' : '#81C784'
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 'bold',
+                    color: syncStatus === 'error' ? '#EA4335' : '#2E7D32'
+                  }}
+                >
+                  {syncStatus === 'saving'
+                    ? t('syncSaving')
+                    : syncStatus === 'error'
+                    ? t('syncError')
+                    : t('syncSaved')}
+                </Text>
+              </TouchableOpacity>
+            )}
+
+            {isAdmin && hasBracket && (
+              <TouchableOpacity onPress={handleResetBracket}>
+                <Text style={[styles.backBtn, { color: '#EA4335' }]}>{t('reset')}</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+
+        {/* 상단 부서 전환 탭 */}
+        <View style={styles.sessionTabContainer}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{ alignItems: 'center', paddingHorizontal: 15 }}
+          >
+            {sessions.map((s) => (
+              <TouchableOpacity
+                key={s.id}
+                style={[styles.sessionTab, activeSession?.id === s.id && styles.sessionTabActive]}
+                onPress={() => {
+                  setActiveSessionId(s.id);
+                  setViewMode('auto');
+                }}
+              >
+                <Text style={[styles.sessionTabText, activeSession?.id === s.id && styles.sessionTabTextActive]}>
+                  {s.name}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </ScrollView>
+        </View>
+
+        {hasBracket && isAdmin && (
+          <View style={{ backgroundColor: '#FFF8E1', paddingVertical: 7, paddingHorizontal: 14, borderBottomWidth: 1, borderColor: '#FFE082' }}>
+            <Text style={{ fontSize: 11, color: '#8D6E63', fontWeight: '600' }}>
+              {t('bracketLockedBanner')}
+            </Text>
+          </View>
+        )}
+
+        {!hasBracket ? (
+          <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 30 }}>
+            <Text style={{ fontSize: 16, color: '#666', textAlign: 'center', lineHeight: 25 }}>
+              {t('waitingTourneyStart', { groupName: activeSession?.name || '' })}
+            </Text>
+          </View>
+        ) : (
+          <>
+            <ScrollView style={{ flex: 1, backgroundColor: '#fcfcfc' }}>
+              <ScrollView horizontal contentContainerStyle={{ padding: 20, paddingBottom: 300 }}>
+                <View ref={bracketCaptureRef} collapsable={false} style={styles.bracketBoard}>
+                  <Text style={[styles.roundTitle, { fontSize: 17, marginBottom: 20, alignSelf: 'flex-start' }]}>
+                    {t('tournamentBracket', { groupName: activeSession.name, size: activeSession.size })}
+                  </Text>
+                  <View style={{ flexDirection: 'row' }}>
+                    {activeRounds.map((round, rIdx) => {
+                      const isFinal = rIdx === activeRounds.length - 1;
+                      const roundName = isFinal
+                        ? t('finals')
+                        : t('roundOf', { size: Math.pow(2, activeRounds.length - rIdx) });
+                      return (
+                        <View key={`round-${rIdx}`} style={styles.roundColumn}>
+                          <Text style={styles.roundTitle}>{roundName}</Text>
+                          <View style={styles.matchesColumn}>
+                            {round.map((m, mIdx) => (
+                              <TournamentMatchCard
+                                key={m ? m.id : `empty-${mIdx}`}
+                                m={m}
+                                rIdx={rIdx}
+                                mIdx={mIdx}
+                                isFinal={isFinal}
+                                canScore={canScore}
+                                onSelect={(r, mId, matchObj) => {
+                                  if (!canScore) return;
+                                  setSelectedMatchInfo({
+                                    rIdx: r,
+                                    mIdx: mId,
+                                    p1: matchObj.p1,
+                                    p2: matchObj.p2
+                                  });
+                                }}
+                              />
+                            ))}
+                          </View>
+                        </View>
+                      );
+                    })}
+                  </View>
+                </View>
+              </ScrollView>
+            </ScrollView>
+
+            {/* 하단 결과 공유·저장·인쇄 바 */}
+            <View
+              style={{
+                flexDirection: 'row',
+                padding: 14,
+                paddingBottom: Platform.OS === 'android' ? 50 : 25,
+                backgroundColor: '#fff',
+                borderTopWidth: 1,
+                borderColor: '#eee'
+              }}
+            >
+              <TouchableOpacity style={[styles.actionBtn3, { backgroundColor: '#FBBC04' }]} onPress={handleShareTourneyResults}>
+                <Text style={styles.actionBtn3Text}>📤 결과 공유</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.actionBtn3, { backgroundColor: '#34A853', marginHorizontal: 8 }]}
+                onPress={() => setIsTourneySaveModal(true)}
+              >
+                <Text style={styles.actionBtn3Text}>⬇️ 이미지 저장</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.actionBtn3, { backgroundColor: '#5F6368' }]}
+                onPress={() => (Platform.OS === 'web' ? window.print() : showNotice('알림', 'PC 환경에서 인쇄할 수 있습니다.'))}
+              >
+                <Text style={styles.actionBtn3Text}>🖨️ 결과 인쇄</Text>
+              </TouchableOpacity>
+            </View>
+          </>
+        )}
+
+        {/* 이미지 저장 모달 */}
+        {isTourneySaveModal && (
+          <Modal visible={true} transparent animationType="none" onRequestClose={() => setIsTourneySaveModal(false)}>
+            <View style={styles.modalBg}>
+              <View style={styles.modalBox}>
+                <Text style={styles.sectionTitle}>{t('selectSaveOption')}</Text>
+                <TouchableOpacity
+                  style={styles.exportListItem}
+                  onPress={() => {
+                    captureAndSaveImage(bracketCaptureRef, activeSession?.size >= 64);
+                    setIsTourneySaveModal(false);
+                  }}
+                >
+                  <Text style={styles.exportListText}>📸 {t('saveFullImage')}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.actionBtn, { backgroundColor: '#ccc', padding: 12, borderRadius: 8, marginTop: 14 }]}
+                  onPress={() => setIsTourneySaveModal(false)}
+                >
+                  <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('cancel')}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </Modal>
+        )}
+
+        {/* 승자 선택 및 1:1 경기 기록지 모달 */}
+        {canScore && Boolean(selectedMatchInfo) && (
+          <Modal visible={true} transparent animationType="none" onRequestClose={() => setSelectedMatchInfo(null)}>
+            <View style={styles.modalBg}>
+              <View style={styles.modalBox}>
+                <Text style={{ fontSize: 18, fontWeight: 'bold', marginBottom: 18, textAlign: 'center' }}>
+                  {t('selectWinner')}
+                </Text>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-around', width: '100%' }}>
+                  <TouchableOpacity style={styles.winnerBtn} onPress={() => handleSelectWinner(selectedMatchInfo.p1)}>
+                    <Text style={styles.winnerBtnText}>{selectedMatchInfo.p1}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={styles.winnerBtn} onPress={() => handleSelectWinner(selectedMatchInfo.p2)}>
+                    <Text style={styles.winnerBtnText}>{selectedMatchInfo.p2}</Text>
+                  </TouchableOpacity>
+                </View>
+
+                <View style={{ flexDirection: 'row', marginTop: 26, justifyContent: 'center', alignItems: 'center', gap: 28 }}>
+                  <TouchableOpacity onPress={() => setSelectedMatchInfo(null)}>
+                    <Text style={{ color: '#888', fontSize: 15, fontWeight: 'bold' }}>{t('cancel')}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => captureAndSaveImage(scorecardCaptureRef, false)}>
+                    <Text style={{ color: '#1A73E8', fontSize: 15, fontWeight: 'bold' }}>기록지 저장(출력)</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            </View>
+          </Modal>
+        )}
+
+        {/* 숨겨진 1:1 기록지 캡처 뷰 */}
+        <View pointerEvents="none" style={{ position: 'absolute', top: -10000, left: 0, opacity: 0 }}>
+          <View ref={scorecardCaptureRef} collapsable={false} style={{ width: 400, backgroundColor: '#fff', padding: 20 }}>
+            {selectedMatchInfo && hasBracket && (
+              <View style={{ width: '100%', borderWidth: 2, borderColor: '#000', padding: 15, borderRadius: 10 }}>
+                <Text style={{ fontSize: 20, fontWeight: 'bold', textAlign: 'center', marginBottom: 16 }}>
+                  {t('matchScorecardTitle', { groupName: activeSession?.name || '' })}
+                </Text>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', borderBottomWidth: 1, borderColor: '#ccc', paddingBottom: 8, marginBottom: 14 }}>
+                  <Text style={{ fontSize: 15, fontWeight: 'bold' }}>
+                    {selectedMatchInfo.rIdx === activeRounds.length - 1
+                      ? t('finals')
+                      : t('roundOf', { size: Math.pow(2, activeRounds.length - selectedMatchInfo.rIdx) })}{' '}
+                    - {selectedMatchInfo.mIdx + 1}경기
+                  </Text>
+                  <Text style={{ fontSize: 13 }}>{t('matchRefAndTable', { ref: '________' })}</Text>
+                </View>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-around', alignItems: 'center', marginBottom: 18 }}>
+                  <Text style={{ fontSize: 20, fontWeight: 'bold', flex: 1, textAlign: 'center' }}>{selectedMatchInfo.p1}</Text>
+                  <Text style={{ fontSize: 15, color: '#666', marginHorizontal: 10 }}>VS</Text>
+                  <Text style={{ fontSize: 20, fontWeight: 'bold', flex: 1, textAlign: 'center' }}>{selectedMatchInfo.p2}</Text>
+                </View>
+                {[1, 2, 3, 4, 5].map((g) => (
+                  <View key={`g-${g}`} style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginBottom: 10 }}>
+                    <Text style={{ width: 60, fontSize: 14, color: '#555' }}>{t('gameNum', { num: g })}</Text>
+                    <View style={{ width: 60, height: 34, borderWidth: 1, borderColor: '#aaa', borderRadius: 5 }} />
+                    <Text style={{ marginHorizontal: 14, fontSize: 16 }}>:</Text>
+                    <View style={{ width: 60, height: 34, borderWidth: 1, borderColor: '#aaa', borderRadius: 5 }} />
+                  </View>
+                ))}
+                <View style={{ borderTopWidth: 2, borderColor: '#000', paddingTop: 12, marginTop: 8, alignItems: 'center' }}>
+                  <Text style={{ fontWeight: 'bold', fontSize: 14 }}>{t('finalWinner')}</Text>
+                </View>
+              </View>
+            )}
+          </View>
         </View>
       </View>
     );
   }
 
-  const parsedNumPlayers = Math.min(256, Math.max(2, parseInt(activeSession.numPlayers || '4', 10) || 4));
-  let previewBracketSize = 2;
-  while (previewBracketSize < parsedNumPlayers) {
-    previewBracketSize *= 2;
-  }
-  const previewByes = previewBracketSize - parsedNumPlayers;
+  // ==========================================
+  // 2) 운영자 전용: 토너먼트 설정 및 시드 배정 화면
+  // ==========================================
+  const totalCountNum = Math.min(256, Math.max(0, parseInt(activeSession?.numPlayers || '0', 10) || 0));
 
   return (
     <View style={styles.screenContainer}>
-      {/* 상단 헤더 */}
       <View style={styles.header}>
         <TouchableOpacity onPress={() => setScreen('Home')}>
           <Text style={styles.backBtn}>{t('backToMain')}</Text>
         </TouchableOpacity>
         <Text style={[styles.headerTitle, { flexShrink: 1 }]} numberOfLines={1}>
-          {effectiveView === 'setup'
-            ? t('tournamentSetupTitle', { groupName: activeSession.name })
-            : hasBracket
-            ? t('tournamentBracket', { groupName: activeSession.name, size: activeSession.size || previewBracketSize })
-            : t('bracketBoard', { groupName: activeSession.name })}
+          {t('tournamentSetupTitle', { groupName: activeSession?.name || '' })}
         </Text>
-        <View style={{ flexDirection: 'row', gap: 6 }}>
-          {isAdmin && effectiveView === 'setup' && hasBracket && (
-            <TouchableOpacity
-              onPress={() => setViewMode('bracket')}
-              style={{ backgroundColor: '#1A73E8', paddingVertical: 6, paddingHorizontal: 10, borderRadius: 8 }}
-            >
-              <Text style={{ color: '#fff', fontWeight: 'bold', fontSize: 12 }}>{t('goToActiveGame')}</Text>
-            </TouchableOpacity>
-          )}
-          {isAdmin && effectiveView === 'bracket' && (
-            <TouchableOpacity
-              onPress={() => {
-                if (isLocked) {
-                  Alert.alert(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
-                  return;
-                }
-                setViewMode('setup');
-              }}
-              style={{ backgroundColor: '#eef2f6', paddingVertical: 6, paddingHorizontal: 10, borderRadius: 8 }}
-            >
-              <Text style={{ color: '#1A73E8', fontWeight: 'bold', fontSize: 12 }}>{t('backToSetup')}</Text>
-            </TouchableOpacity>
-          )}
-        </View>
+        {hasBracket ? (
+          <TouchableOpacity onPress={() => setViewMode('bracket')}>
+            <Text style={[styles.backBtn, { color: '#34A853' }]}>{t('goToActiveGame')}</Text>
+          </TouchableOpacity>
+        ) : (
+          <View style={{ width: 50 }} />
+        )}
       </View>
 
-      {/* 부서 선택 탭 바 */}
-      <View style={{ backgroundColor: '#fff', borderBottomWidth: 1, borderColor: '#e0e0e0' }}>
+      {/* 부서 탭 */}
+      <View style={styles.sessionTabContainer}>
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 9, gap: 8, alignItems: 'center' }}
+          contentContainerStyle={{ alignItems: 'center', paddingHorizontal: 15 }}
         >
-          {sessions.map((s) => {
-            const isCurr = s.id === activeSession.id;
-            return (
-              <TouchableOpacity
-                key={s.id}
-                onPress={() => {
-                  setActiveSessionId(s.id);
-                  setViewMode('auto');
-                }}
-                style={[styles.groupTabBtn, isCurr && styles.groupTabBtnActive]}
-              >
-                <Text style={[styles.groupTabText, isCurr && styles.groupTabTextActive]}>
-                  {s.isLocked ? '🔒 ' : ''}{s.name}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-
-          {isAdmin && (
+          {sessions.map((s) => (
             <TouchableOpacity
+              key={s.id}
+              style={[styles.sessionTab, activeSession?.id === s.id && styles.sessionTabActive]}
               onPress={() => {
-                setNewDivName('');
-                setShowAddDivModal(true);
+                setActiveSessionId(s.id);
+                setViewMode('auto');
               }}
-              style={[styles.groupTabBtn, { backgroundColor: '#e8f0fe', borderColor: '#1A73E8' }]}
             >
-              <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#1A73E8' }}>{t('addGroup')}</Text>
+              <Text style={[styles.sessionTabText, activeSession?.id === s.id && styles.sessionTabTextActive]}>
+                {s.name}
+              </Text>
             </TouchableOpacity>
-          )}
+          ))}
+          <TouchableOpacity style={styles.sessionTabAdd} onPress={() => setShowAddDivModal(true)}>
+            <Text style={styles.sessionTabAddText}>{t('addGroup')}</Text>
+          </TouchableOpacity>
         </ScrollView>
       </View>
 
-      {/* 잠금 배너 표시 */}
-      {isLocked && (
-        <View style={styles.lockedBannerBox}>
-          <Text style={styles.lockedBannerText}>{t('bracketLockedBanner')}</Text>
-        </View>
-      )}
-
-      {/* ========================================== */}
-      {/* A. 관리자용 토너먼트 설정 화면              */}
-      {/* ========================================== */}
-      {effectiveView === 'setup' && isAdmin ? (
-        <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 90 }} keyboardShouldPersistTaps="handled">
-          <View style={styles.cardBox}>
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-              <Text style={styles.sectionTitle}>{t('basicInfo')}</Text>
-              {sessions.length > 1 && (
-                <TouchableOpacity
-                  onPress={() => handleDeleteDivision(activeSession)}
-                  style={{
-                    backgroundColor: '#fff5f5',
-                    paddingVertical: 5,
-                    paddingHorizontal: 10,
-                    borderRadius: 6,
-                    borderWidth: 1,
-                    borderColor: '#f5c2c7'
-                  }}
-                >
-                  <Text style={{ color: '#D93025', fontSize: 12, fontWeight: 'bold' }}>{t('delGroup')}</Text>
-                </TouchableOpacity>
-              )}
-            </View>
-
-            {/* 모드 선택: 리그전 불러오기 vs 직접 설정 */}
-            <View style={{ flexDirection: 'row', gap: 8, marginBottom: 16 }}>
-              <TouchableOpacity
-                onPress={() => updateSingleTourneySession(activeSession.id, { importMode: true })}
-                style={[
-                  styles.modeToggleBtn,
-                  activeSession.importMode && styles.modeToggleBtnActive
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.modeToggleText,
-                    activeSession.importMode && styles.modeToggleTextActive
-                  ]}
-                >
-                  {t('importLeague')}
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                onPress={() =>
-                  updateSingleTourneySession(activeSession.id, { importMode: false, importedPlayers: null })
-                }
-                style={[
-                  styles.modeToggleBtn,
-                  !activeSession.importMode && styles.modeToggleBtnActive
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.modeToggleText,
-                    !activeSession.importMode && styles.modeToggleTextActive
-                  ]}
-                >
-                  {t('manualSelect')}
-                </Text>
-              </TouchableOpacity>
-            </View>
-
-            {activeSession.importMode ? (
-              <View>
-                <Text style={styles.fieldLabel}>{t('rankRange')}</Text>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-                  <TextInput
-                    style={[styles.input, { flex: 0, width: 70, textAlign: 'center', backgroundColor: '#f9f9f9', borderRadius: 8 }]}
-                    keyboardType="numeric"
-                    value={String(activeSession.rankStart || '1')}
-                    onChangeText={(v) =>
-                      updateSingleTourneySession(activeSession.id, { rankStart: v.replace(/[^0-9]/g, '') })
-                    }
-                  />
-                  <Text style={{ fontSize: 14, color: '#333' }}>~</Text>
-                  <TextInput
-                    style={[styles.input, { flex: 0, width: 70, textAlign: 'center', backgroundColor: '#f9f9f9', borderRadius: 8 }]}
-                    keyboardType="numeric"
-                    value={String(activeSession.rankEnd || '2')}
-                    onChangeText={(v) =>
-                      updateSingleTourneySession(activeSession.id, { rankEnd: v.replace(/[^0-9]/g, '') })
-                    }
-                  />
-                  <Text style={{ fontSize: 14, color: '#333', fontWeight: 'bold' }}>{t('toRank')}</Text>
-                </View>
-
-                <TouchableOpacity
-                  style={[styles.genBtn, { backgroundColor: '#34A853', marginBottom: 14 }]}
-                  onPress={handleImportFromLeague}
-                >
-                  <Text style={styles.genBtnText}>{t('importBtn')}</Text>
-                </TouchableOpacity>
-
-                {Array.isArray(activeSession.importedPlayers) && activeSession.importedPlayers.length > 0 && (
-                  <View style={{ backgroundColor: '#f8f9fa', padding: 12, borderRadius: 8, borderWidth: 1, borderColor: '#e0e0e0' }}>
-                    <Text style={{ fontWeight: 'bold', fontSize: 13, color: '#1A73E8', marginBottom: 8 }}>
-                      {t('importedCount', { count: activeSession.importedPlayers.length })}
-                    </Text>
-                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                      {activeSession.importedPlayers.map((pName, idx) => (
-                        <View
-                          key={`${pName}_${idx}`}
-                          style={{
-                            backgroundColor: '#fff',
-                            paddingVertical: 5,
-                            paddingHorizontal: 9,
-                            borderRadius: 14,
-                            borderWidth: 1,
-                            borderColor: '#d2e3fc'
-                          }}
-                        >
-                          <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#333' }}>
-                            #{idx + 1} {pName}
-                          </Text>
-                        </View>
-                      ))}
-                    </View>
-                  </View>
-                )}
-              </View>
-            ) : (
-              <View>
-                <Text style={styles.fieldLabel}>{t('totalPlayers')}</Text>
-                <TextInput
-                  style={[styles.input, { flex: 0, backgroundColor: '#f9f9f9', borderRadius: 8, paddingHorizontal: 12, marginBottom: 8 }]}
-                  keyboardType="numeric"
-                  value={String(activeSession.numPlayers || '4')}
-                  onChangeText={(v) =>
-                    updateSingleTourneySession(activeSession.id, { numPlayers: v.replace(/[^0-9]/g, '') })
-                  }
-                />
-                <Text style={{ fontSize: 12, color: '#1A73E8', fontWeight: 'bold', marginBottom: 14 }}>
-                  {t('autoByeInfo', { size: previewBracketSize, byes: previewByes })}
-                </Text>
-
-                {/* 시드 배정 슬롯 (최대 16번 시드까지 UI 노출) */}
-                <Text style={[styles.sectionTitle, { fontSize: 15, marginBottom: 10 }]}>
-                  {t('seedAssignment')}
-                </Text>
-                {Array.from({ length: Math.min(parsedNumPlayers, 16) }, (_, idx) => {
-                  const slotNum = String(idx + 1);
-                  const assigned = (activeSession.seeds || {})[slotNum] || '';
-                  return (
-                    <View
-                      key={slotNum}
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        paddingVertical: 8,
-                        borderBottomWidth: 1,
-                        borderColor: '#eee'
-                      }}
-                    >
-                      <Text style={{ fontSize: 13, fontWeight: 'bold', color: '#444' }}>
-                        {t('seedSlot', { num: slotNum })}
-                      </Text>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                        <TouchableOpacity
-                          onPress={() => {
-                            setSeedSearch('');
-                            setSeedModalSlot(slotNum);
-                          }}
-                          style={{
-                            backgroundColor: assigned ? '#e8f0fe' : '#f1f3f4',
-                            paddingVertical: 6,
-                            paddingHorizontal: 12,
-                            borderRadius: 8,
-                            borderWidth: 1,
-                            borderColor: assigned ? '#1A73E8' : '#ccc'
-                          }}
-                        >
-                          <Text style={{ fontSize: 13, fontWeight: 'bold', color: assigned ? '#1A73E8' : '#666' }}>
-                            {assigned || t('unselected')}
-                          </Text>
-                        </TouchableOpacity>
-                        {assigned ? (
-                          <TouchableOpacity
-                            onPress={() => {
-                              const nextSeeds = { ...(activeSession.seeds || {}) };
-                              delete nextSeeds[slotNum];
-                              updateSingleTourneySession(activeSession.id, { seeds: nextSeeds });
-                            }}
-                            style={{ padding: 6 }}
-                          >
-                            <Text style={{ color: '#EA4335', fontWeight: 'bold' }}>✕</Text>
-                          </TouchableOpacity>
-                        ) : null}
-                      </View>
-                    </View>
-                  );
-                })}
-              </View>
-            )}
-
-            <TouchableOpacity
-              style={[styles.genBtn, { backgroundColor: '#1A73E8', marginTop: 20 }]}
-              onPress={handleGenerateBracket}
-            >
-              <Text style={styles.genBtnText}>{t('genBracketBtn')}</Text>
-            </TouchableOpacity>
+      <ScrollView contentContainerStyle={{ padding: 20, paddingBottom: 100 }} keyboardShouldPersistTaps="always">
+        {isLocked && (
+          <View style={{ backgroundColor: '#FFF8E1', padding: 12, borderRadius: 10, borderWidth: 1, borderColor: '#FFE082', marginBottom: 16 }}>
+            <Text style={{ fontSize: 12, color: '#795548', fontWeight: 'bold', lineHeight: 18 }}>
+              {t('bracketLockedBanner')}
+            </Text>
           </View>
-        </ScrollView>
-      ) : (
-        /* ========================================== */
-        /* B. 토너먼트 대진표 화면 (관전·진행·관리)     */
-        /* ========================================== */
-        <View style={{ flex: 1 }}>
-          {/* 대진표 상단 툴바 */}
-          <View
-            style={{
-              flexDirection: 'row',
-              flexWrap: 'wrap',
-              gap: 6,
-              padding: 10,
-              backgroundColor: '#f8f9fa',
-              borderBottomWidth: 1,
-              borderColor: '#e0e0e0',
-              alignItems: 'center'
-            }}
-          >
-            <TouchableOpacity
-              onPress={() => setIsColorMode((v) => !v)}
-              style={[styles.toolChipBtn, isColorMode && { backgroundColor: '#e8f0fe', borderColor: '#1A73E8' }]}
-            >
-              <Text style={{ fontSize: 12, fontWeight: 'bold', color: isColorMode ? '#1A73E8' : '#444' }}>
-                {isColorMode ? t('colorOn') : t('colorOff')}
-              </Text>
+        )}
+
+        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+          <Text style={[styles.sectionTitle, { marginBottom: 0 }]}>{t('basicInfo')}</Text>
+          {sessions.length > 1 && !isLocked && (
+            <TouchableOpacity onPress={() => handleDeleteDivision(activeSession)}>
+              <Text style={{ color: '#EA4335', fontSize: 12, fontWeight: 'bold' }}>{t('delGroup')}</Text>
             </TouchableOpacity>
-
-            {hasBracket && (
-              <>
-                <TouchableOpacity
-                  onPress={() => handleSaveViewImage(bracketCaptureRef, `${activeSession.name}_대진표`)}
-                  style={styles.toolChipBtn}
-                >
-                  <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#333' }}>
-                    📸 {t('saveFullImage')}
-                  </Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  onPress={handleShareTournamentSummary}
-                  style={styles.toolChipBtn}
-                >
-                  <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#188038' }}>
-                    🏆 {t('export')}
-                  </Text>
-                </TouchableOpacity>
-
-                {Platform.OS === 'web' && (
-                  <TouchableOpacity
-                    onPress={() => typeof window !== 'undefined' && window.print()}
-                    style={styles.toolChipBtn}
-                  >
-                    <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#333' }}>{t('printBtn')}</Text>
-                  </TouchableOpacity>
-                )}
-              </>
-            )}
-
-            {isAdmin && hasBracket && (
-              <>
-                <TouchableOpacity
-                  onPress={handleToggleLock}
-                  style={[
-                    styles.toolChipBtn,
-                    {
-                      backgroundColor: isLocked ? '#fff5f5' : '#eaf3de',
-                      borderColor: isLocked ? '#D93025' : '#81C784'
-                    }
-                  ]}
-                >
-                  <Text style={{ fontSize: 12, fontWeight: 'bold', color: isLocked ? '#D93025' : '#2E7D32' }}>
-                    {isLocked
-                      ? locale === 'en'
-                        ? '🔓 Unlock'
-                        : '🔓 잠금 해제'
-                      : locale === 'en'
-                      ? '🔒 Lock Bracket'
-                      : '🔒 대진 잠금'}
-                  </Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  onPress={handleResetBracket}
-                  style={[styles.toolChipBtn, { backgroundColor: '#fff5f5', borderColor: '#f5c2c7' }]}
-                >
-                  <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#EA4335' }}>{t('resetBoardBtn')}</Text>
-                </TouchableOpacity>
-              </>
-            )}
-          </View>
-
-          {!hasBracket ? (
-            <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 30 }}>
-              <Text style={{ fontSize: 40, marginBottom: 12 }}>🏆</Text>
-              <Text style={{ fontSize: 15, color: '#555', textAlign: 'center', lineHeight: 23, fontWeight: 'bold' }}>
-                {t('waitingTourneyStart', { groupName: activeSession.name })}
-              </Text>
-            </View>
-          ) : (
-            <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 80 }}>
-              <ScrollView horizontal showsHorizontalScrollIndicator={true}>
-                <View
-                  ref={bracketCaptureRef}
-                  collapsable={false}
-                  style={{
-                    flexDirection: 'row',
-                    padding: 18,
-                    backgroundColor: '#fff',
-                    gap: 24
-                  }}
-                >
-                  {activeRounds.map((roundMatches, rIdx) => {
-                    const totalR = activeRounds.length;
-                    const cardSpacing = Math.pow(2, rIdx) * 14;
-                    return (
-                      <View key={`round_${rIdx}`} style={{ width: 220 }}>
-                        <View
-                          style={{
-                            backgroundColor: rIdx === totalR - 1 ? '#FBBC04' : '#1A73E8',
-                            paddingVertical: 8,
-                            paddingHorizontal: 12,
-                            borderRadius: 8,
-                            marginBottom: 14,
-                            alignItems: 'center'
-                          }}
-                        >
-                          <Text
-                            style={{
-                              fontWeight: 'bold',
-                              fontSize: 14,
-                              color: rIdx === totalR - 1 ? '#222' : '#fff'
-                            }}
-                          >
-                            {getRoundLabel(rIdx, totalR)}
-                          </Text>
-                        </View>
-
-                        <View style={{ justifyContent: 'space-around', flex: 1, gap: cardSpacing }}>
-                          {(roundMatches || []).map((match, mIdx) => {
-                            const p1Text = match.p1 === 'BYE' ? t('bye') : match.p1 || t('waiting');
-                            const p2Text = match.p2 === 'BYE' ? t('bye') : match.p2 || t('waiting');
-                            const p1IsWinner = Boolean(match.winner && match.winner === match.p1);
-                            const p2IsWinner = Boolean(match.winner && match.winner === match.p2);
-                            const canPick =
-                              canScore &&
-                              !isLocked &&
-                              !match.isBye &&
-                              match.p1 &&
-                              match.p2 &&
-                              match.p1 !== 'BYE' &&
-                              match.p2 !== 'BYE';
-
-                            return (
-                              <View key={match.id || `m_${mIdx}`} style={styles.bracketMatchCard}>
-                                {/* 경기 헤더 (심판 + 1:1 기록지 버튼) */}
-                                <View
-                                  style={{
-                                    flexDirection: 'row',
-                                    justifyContent: 'space-between',
-                                    alignItems: 'center',
-                                    backgroundColor: '#f1f3f4',
-                                    paddingHorizontal: 8,
-                                    paddingVertical: 4,
-                                    borderBottomWidth: 1,
-                                    borderColor: '#e0e0e0'
-                                  }}
-                                >
-                                  <Text style={{ fontSize: 11, color: '#555', fontWeight: 'bold' }} numberOfLines={1}>
-                                    #{mIdx + 1} · {t('referee', { ref: match.ref || '-' })}
-                                  </Text>
-                                  {!match.isBye && (
-                                    <TouchableOpacity
-                                      onPress={() =>
-                                        setSelectedMatchInfo({
-                                          match,
-                                          roundLabel: getRoundLabel(rIdx, totalR),
-                                          matchNum: mIdx + 1
-                                        })
-                                      }
-                                      style={{ paddingHorizontal: 4 }}
-                                    >
-                                      <Text style={{ fontSize: 12 }}>📋</Text>
-                                    </TouchableOpacity>
-                                  )}
-                                </View>
-
-                                {/* 선수 1 슬롯 */}
-                                <TouchableOpacity
-                                  disabled={!canPick}
-                                  onPress={() => handleSelectWinner(rIdx, mIdx, match.p1)}
-                                  style={[
-                                    styles.bracketPlayerRow,
-                                    { borderBottomWidth: 1, borderColor: '#eee' },
-                                    p1IsWinner && { backgroundColor: '#e8f0fe' }
-                                  ]}
-                                >
-                                  <Text
-                                    style={{
-                                      fontSize: 13,
-                                      fontWeight: p1IsWinner ? 'bold' : '600',
-                                      color:
-                                        match.p1 === 'BYE' || !match.p1
-                                          ? '#999'
-                                          : getColorForPlayer(match.p1, isColorMode),
-                                      flex: 1
-                                    }}
-                                    numberOfLines={1}
-                                  >
-                                    {p1Text}
-                                  </Text>
-                                  {p1IsWinner && <Text style={{ fontSize: 12 }}>👑</Text>}
-                                </TouchableOpacity>
-
-                                {/* 선수 2 슬롯 */}
-                                <TouchableOpacity
-                                  disabled={!canPick}
-                                  onPress={() => handleSelectWinner(rIdx, mIdx, match.p2)}
-                                  style={[
-                                    styles.bracketPlayerRow,
-                                    p2IsWinner && { backgroundColor: '#e8f0fe' }
-                                  ]}
-                                >
-                                  <Text
-                                    style={{
-                                      fontSize: 13,
-                                      fontWeight: p2IsWinner ? 'bold' : '600',
-                                      color:
-                                        match.p2 === 'BYE' || !match.p2
-                                          ? '#999'
-                                          : getColorForPlayer(match.p2, isColorMode),
-                                      flex: 1
-                                    }}
-                                    numberOfLines={1}
-                                  >
-                                    {p2Text}
-                                  </Text>
-                                  {p2IsWinner && <Text style={{ fontSize: 12 }}>👑</Text>}
-                                </TouchableOpacity>
-                              </View>
-                            );
-                          })}
-                        </View>
-                      </View>
-                    );
-                  })}
-                </View>
-              </ScrollView>
-            </ScrollView>
           )}
         </View>
-      )}
 
-      {/* 모달 1: 새 부서 추가 */}
-      <Modal visible={showAddDivModal} transparent animationType="fade">
-        <View style={styles.modalBg}>
-          <View style={[styles.modalBox, { padding: 22 }]}>
-            <Text style={[styles.sectionTitle, { fontSize: 17, marginBottom: 12 }]}>{t('groupNameInputTitle')}</Text>
-            <TextInput
-              style={[
-                styles.input,
-                { flex: 0, width: '100%', backgroundColor: '#f9f9f9', borderRadius: 8, paddingHorizontal: 12, marginBottom: 16 }
-              ]}
-              placeholder={t('groupNamePlaceholder')}
-              placeholderTextColor="#999"
-              value={newDivName}
-              onChangeText={setNewDivName}
-              maxLength={25}
-            />
-            <View style={{ flexDirection: 'row', gap: 10 }}>
-              <TouchableOpacity
-                style={{ flex: 1, backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                onPress={() => setShowAddDivModal(false)}
-              >
-                <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('cancel')}</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={{ flex: 1, backgroundColor: '#1A73E8', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                onPress={handleAddDivision}
-              >
-                <Text style={{ fontWeight: 'bold', color: '#fff' }}>{t('addBtn')}</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* 모달 2: 시드 선수 선택 */}
-      <Modal visible={Boolean(seedModalSlot)} transparent animationType="slide">
-        <View style={styles.modalBg}>
-          <View style={[styles.modalBox, { padding: 20, maxHeight: '80%' }]}>
-            <Text style={[styles.sectionTitle, { fontSize: 16, marginBottom: 10 }]}>
-              {t('seedSlot', { num: seedModalSlot || '' })}
+        <View style={styles.radioGroup}>
+          <TouchableOpacity
+            disabled={isLocked}
+            style={[styles.radioBtn, activeSession?.importMode && styles.radioBtnActive]}
+            onPress={() => updateSingleTourneySession(activeSession.id, { importMode: true }, false)}
+          >
+            <Text style={[styles.radioText, activeSession?.importMode && styles.radioTextActive]}>
+              {t('importLeague')}
             </Text>
-            <TextInput
-              style={[
-                styles.input,
-                { flex: 0, width: '100%', backgroundColor: '#f9f9f9', borderRadius: 8, paddingHorizontal: 12, marginBottom: 10 }
-              ]}
-              placeholder={t('searchPlayerPlaceholder')}
-              placeholderTextColor="#999"
-              value={seedSearch}
-              onChangeText={setSeedSearch}
-            />
-            <ScrollView style={{ maxHeight: 300 }}>
-              {allPlayerNames
-                .filter((name) => name.toLowerCase().includes(seedSearch.trim().toLowerCase()))
-                .map((name) => {
-                  const alreadySeeded = Object.values(activeSession.seeds || {}).includes(name);
-                  return (
-                    <TouchableOpacity
-                      key={name}
-                      disabled={alreadySeeded}
-                      onPress={() => {
-                        const nextSeeds = { ...(activeSession.seeds || {}), [seedModalSlot]: name };
-                        updateSingleTourneySession(activeSession.id, { seeds: nextSeeds });
-                        setSeedModalSlot(null);
-                      }}
-                      style={{
-                        paddingVertical: 11,
-                        paddingHorizontal: 10,
-                        borderBottomWidth: 1,
-                        borderColor: '#eee',
-                        opacity: alreadySeeded ? 0.4 : 1
-                      }}
-                    >
-                      <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#222' }}>{name}</Text>
-                    </TouchableOpacity>
-                  );
-                })}
-            </ScrollView>
+          </TouchableOpacity>
+          <TouchableOpacity
+            disabled={isLocked}
+            style={[styles.radioBtn, !activeSession?.importMode && styles.radioBtnActive]}
+            onPress={() =>
+              updateSingleTourneySession(activeSession.id, { importMode: false, importedPlayers: null, seeds: {} }, false)
+            }
+          >
+            <Text style={[styles.radioText, !activeSession?.importMode && styles.radioTextActive]}>
+              {t('manualSelect')}
+            </Text>
+          </TouchableOpacity>
+        </View>
+
+        {activeSession?.importMode && (
+          <View style={{ backgroundColor: '#eef2f6', padding: 15, borderRadius: 8, marginBottom: 15 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 10 }}>
+              <Text style={{ fontWeight: 'bold', color: '#1A73E8', marginRight: 10 }}>{t('rankRange')}</Text>
+              <TextInput
+                editable={!isLocked}
+                style={[styles.input, { flex: 0, width: 44, textAlign: 'center', padding: 5, minHeight: 36, backgroundColor: '#fff' }]}
+                keyboardType="numeric"
+                value={activeSession.rankStart}
+                onChangeText={(v) =>
+                  updateSingleTourneySession(activeSession.id, { rankStart: v.replace(/[^0-9]/g, '') }, false)
+                }
+              />
+              <Text> ~ </Text>
+              <TextInput
+                editable={!isLocked}
+                style={[styles.input, { flex: 0, width: 44, textAlign: 'center', padding: 5, minHeight: 36, backgroundColor: '#fff' }]}
+                keyboardType="numeric"
+                value={activeSession.rankEnd}
+                onChangeText={(v) =>
+                  updateSingleTourneySession(activeSession.id, { rankEnd: v.replace(/[^0-9]/g, '') }, false)
+                }
+              />
+              <Text style={{ marginLeft: 5 }}>{t('toRank')}</Text>
+            </View>
             <TouchableOpacity
-              style={{ backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center', marginTop: 12 }}
-              onPress={() => setSeedModalSlot(null)}
+              disabled={isLocked}
+              style={{ backgroundColor: isLocked ? '#aaa' : '#1A73E8', padding: 11, borderRadius: 6, alignItems: 'center' }}
+              onPress={handleImportFromLeague}
             >
-              <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('close')}</Text>
+              <Text style={{ color: '#fff', fontWeight: 'bold' }}>{t('importBtn')}</Text>
             </TouchableOpacity>
           </View>
-        </View>
-      </Modal>
+        )}
 
-      {/* 모달 3: 토너먼트 1:1 경기 심판 기록지 */}
-      <Modal visible={Boolean(selectedMatchInfo)} transparent animationType="fade">
-        <View style={styles.modalBg}>
-          <View style={[styles.modalBox, { padding: 18, width: '94%', maxWidth: 460 }]}>
-            {selectedMatchInfo && (
-              <>
-                <View
-                  ref={scorecardCaptureRef}
-                  collapsable={false}
-                  style={{
-                    backgroundColor: '#fff',
-                    padding: 16,
-                    borderWidth: 2,
-                    borderColor: '#222',
-                    borderRadius: 6
-                  }}
-                >
-                  <Text style={{ fontSize: 16, fontWeight: 'bold', textAlign: 'center', color: '#111', marginBottom: 4 }}>
-                    {t('matchScorecardTitle', { groupName: `${activeSession.name} · ${selectedMatchInfo.roundLabel}` })}
-                  </Text>
-                  <Text style={{ fontSize: 12, textAlign: 'center', color: '#555', marginBottom: 12 }}>
-                    #{selectedMatchInfo.matchNum} | {t('matchRefAndTable', { ref: selectedMatchInfo.match.ref || '-' })}
-                  </Text>
-
-                  {/* 세트별 점수 기입 표 */}
-                  <View style={{ borderWidth: 1, borderColor: '#333' }}>
-                    <View style={{ flexDirection: 'row', backgroundColor: '#f1f3f4', borderBottomWidth: 1, borderColor: '#333' }}>
-                      <Text style={[styles.scorecardCell, { flex: 2, fontWeight: 'bold' }]}>{t('name')}</Text>
-                      {[1, 2, 3, 4, 5].map((setNum) => (
-                        <Text key={setNum} style={[styles.scorecardCell, { flex: 1, fontWeight: 'bold' }]}>
-                          {setNum}
-                        </Text>
-                      ))}
-                      <Text style={[styles.scorecardCell, { flex: 1.2, fontWeight: 'bold' }]}>{t('sign')}</Text>
-                    </View>
-
-                    {[selectedMatchInfo.match.p1, selectedMatchInfo.match.p2].map((pName, idx) => (
-                      <View
-                        key={idx}
-                        style={{
-                          flexDirection: 'row',
-                          borderBottomWidth: idx === 0 ? 1 : 0,
-                          borderColor: '#333',
-                          minHeight: 38,
-                          alignItems: 'center'
-                        }}
-                      >
-                        <Text style={[styles.scorecardCell, { flex: 2, fontWeight: 'bold' }]} numberOfLines={1}>
-                          {pName || t('waiting')}
-                        </Text>
-                        {[1, 2, 3, 4, 5].map((setNum) => (
-                          <Text key={setNum} style={[styles.scorecardCell, { flex: 1 }]}>
-                            {' '}
-                          </Text>
-                        ))}
-                        <Text style={[styles.scorecardCell, { flex: 1.2 }]}> </Text>
-                      </View>
-                    ))}
-                  </View>
-
-                  <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#333', marginTop: 12 }}>
-                    {t('finalScore')}   ____  :  ____
-                  </Text>
-                  <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#333', marginTop: 8 }}>
-                    {t('finalWinner')}
+        {activeSession?.importedPlayers && activeSession?.importMode && (
+          <View style={{ marginBottom: 15 }}>
+            <Text style={styles.addingToClubHint}>
+              {t('importedCount', { count: activeSession.importedPlayers.length })}
+            </Text>
+            <View style={[styles.tagWrap, { minHeight: 40 }]}>
+              {activeSession.importedPlayers.map((p, idx) => (
+                <View key={`imp-${p}-${idx}`} style={[styles.tag, { backgroundColor: '#fff' }]}>
+                  <Text style={{ fontSize: 12 }}>
+                    {idx + 1}. {p}
                   </Text>
                 </View>
-
-                <View style={{ flexDirection: 'row', gap: 10, marginTop: 14 }}>
-                  <TouchableOpacity
-                    style={{ flex: 1, backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                    onPress={() => setSelectedMatchInfo(null)}
-                  >
-                    <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('close')}</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={{ flex: 1, backgroundColor: '#1A73E8', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                    onPress={() =>
-                      handleSaveViewImage(
-                        scorecardCaptureRef,
-                        `${activeSession.name}_${selectedMatchInfo.roundLabel}_기록지`
-                      )
-                    }
-                  >
-                    <Text style={{ fontWeight: 'bold', color: '#fff' }}>{t('saveImage')}</Text>
-                  </TouchableOpacity>
-                </View>
-              </>
-            )}
+              ))}
+            </View>
           </View>
-        </View>
-      </Modal>
+        )}
+
+        {!activeSession?.importMode && (
+          <>
+            <View style={styles.inputRowBox}>
+              <Text style={{ flex: 1, alignSelf: 'center', fontSize: 15 }}>{t('totalPlayers')}</Text>
+              <TextInput
+                editable={!isLocked}
+                style={[styles.input, { flex: 0.5, textAlign: 'center' }]}
+                keyboardType="numeric"
+                maxLength={3}
+                value={activeSession?.numPlayers || ''}
+                onChangeText={(v) =>
+                  updateSingleTourneySession(activeSession.id, { numPlayers: v.replace(/[^0-9]/g, '') }, false)
+                }
+              />
+            </View>
+            <View style={styles.inputRowBox}>
+              <Text style={{ flex: 1, alignSelf: 'center', fontSize: 15 }}>{t('prelimGroups')}</Text>
+              <TextInput
+                editable={!isLocked}
+                style={[styles.input, { flex: 0.5, textAlign: 'center' }]}
+                keyboardType="numeric"
+                maxLength={2}
+                value={activeSession?.numGroups || ''}
+                onChangeText={(v) =>
+                  updateSingleTourneySession(activeSession.id, { numGroups: v.replace(/[^0-9]/g, '') }, false)
+                }
+              />
+            </View>
+          </>
+        )}
+
+        <Text style={styles.infoText}>{t('autoByeInfo', { size: bracketSize, byes: numByes })}</Text>
+
+        {/* 시드 배정 (수동 설정 모드일 때 표시) */}
+        {!activeSession?.importMode && totalCountNum >= 2 && totalCountNum <= 64 && (
+          <View style={{ marginTop: 16 }}>
+            <Text style={styles.sectionTitle}>{t('seedAssignment')}</Text>
+            {Array.from({ length: totalCountNum }).map((_, idx) => {
+              const seedNum = idx + 1;
+              const currentSeedVal = activeSession?.seeds?.[String(seedNum)] || 'UNSELECTED';
+              const usedNames = Object.entries(activeSession?.seeds || {})
+                .filter(([k, val]) => k !== String(seedNum) && val && val !== 'UNSELECTED')
+                .map(([, val]) => val);
+              const options = ['UNSELECTED', ...allPlayerNames.filter((n) => !usedNames.includes(n))];
+
+              return (
+                <View key={`seed-${seedNum}`} style={styles.seedRow}>
+                  <Text style={styles.seedLabel}>{t('seedSlot', { num: seedNum })}</Text>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                    {options.map((pName) => {
+                      const selected = currentSeedVal === pName;
+                      return (
+                        <TouchableOpacity
+                          key={`${seedNum}-${pName}`}
+                          disabled={isLocked}
+                          onPress={() =>
+                            updateSingleTourneySession(
+                              activeSession.id,
+                              { seeds: { ...(activeSession.seeds || {}), [String(seedNum)]: pName } },
+                              false
+                            )
+                          }
+                          style={[styles.smallTag, selected && { backgroundColor: '#1A73E8', borderColor: '#1A73E8' }]}
+                        >
+                          <Text style={{ color: selected ? '#fff' : '#333', fontSize: 12, fontWeight: 'bold' }}>
+                            {pName === 'UNSELECTED' ? t('unselected') : pName}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </ScrollView>
+                </View>
+              );
+            })}
+          </View>
+        )}
+
+        {hasBracket ? (
+          <View style={{ flexDirection: 'row', gap: 10, marginTop: 24 }}>
+            <TouchableOpacity
+              style={[styles.genBtn, { flex: 1, backgroundColor: '#34A853' }]}
+              onPress={() => setViewMode('bracket')}
+            >
+              <Text style={styles.genBtnText}>{t('goToActiveGame')}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.genBtn, { backgroundColor: '#EA4335', paddingHorizontal: 20 }]}
+              onPress={handleResetBracket}
+            >
+              <Text style={styles.genBtnText}>{t('reset')}</Text>
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <TouchableOpacity style={[styles.genBtn, { marginTop: 24 }]} onPress={handleGenerateBracket}>
+            <Text style={styles.genBtnText}>{t('genBracketBtn')}</Text>
+          </TouchableOpacity>
+        )}
+      </ScrollView>
+
+      {/* 새 부서 추가 모달 */}
+      {showAddDivModal && (
+        <Modal visible={true} transparent animationType="none" onRequestClose={() => setShowAddDivModal(false)}>
+          <View style={styles.modalBg}>
+            <View style={[styles.modalBox, { padding: 24 }]}>
+              <Text style={styles.sectionTitle}>{t('groupNameInputTitle')}</Text>
+              <TextInput
+                style={[styles.input, { flex: 0, width: '100%', marginBottom: 20 }]}
+                placeholder={t('groupNamePlaceholder')}
+                placeholderTextColor="#999"
+                value={newDivName}
+                onChangeText={setNewDivName}
+                maxLength={15}
+              />
+              <View style={{ flexDirection: 'row', gap: 12 }}>
+                <TouchableOpacity
+                  style={[styles.actionBtn, { backgroundColor: '#ccc', padding: 12, borderRadius: 8, flex: 1 }]}
+                  onPress={() => setShowAddDivModal(false)}
+                >
+                  <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('cancel')}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.actionBtn, { backgroundColor: '#34A853', padding: 12, borderRadius: 8, flex: 1 }]}
+                  onPress={handleAddDivision}
+                >
+                  <Text style={{ color: '#fff', fontWeight: 'bold' }}>{t('add')}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+      )}
     </View>
   );
 }
@@ -5191,403 +5066,387 @@ function TournamentScreen({ setScreen }) {
 
 
 
+// Part 9. 리그전(조별 예선) 편성 및 실시간 현황판 (LeagueScreen)
+// 주요 내용: 경기별 점수 입력 카드(LeagueMatchCard), 생성 완료 대진표 잠금 보호(초기화 전까지 명단·대진 수정 차단, 선수 DB 오타 수정만 자동 반영), 대진표 완료 후에도 순위 산정 기준(승점제/승패제) 실시간 선택 기능, 동률 순위 수동 결정, 전체 조 상위권 요약, 현황판·순위표·심판 기록지 이미지 저장 및 인쇄.
 
-// Part 9. 리그전(조별 예선) 화면 (LeagueScreen)
-// 주요 내용: 다중 조(1조, 2조 및 사용자 추가 조) 편성 및 관리, 공용 선수 DB 연동 및 명단 템플릿 저장/불러오기(최대 10개), 연속 경기 최소화 및 공정 심판 자동 배정 대진 생성기, 다중 기기 동시 점수 병합 입력(updateLeagueMatchScore), 실시간 교차표 현황판·상세 순위표(승점 우선/다승 우선 전환, 승자승, 수동 동률 순위 결정), 조별 대진표 잠금 보호(isLocked), 현황판·순위표·심판 기록지(모아찍기/개별 저장)·전체 조 상위권 요약 이미지 저장 및 인쇄.
-
-// 공정한 리그전 경기 순서(연속 경기 최소화) 및 심판 자동 배정 헬퍼
-function buildFairLeagueSchedule(players) {
-  const n = players.length;
-  if (n < 2) return [];
-
-  // 1. 모든 가능한 1:1 대진 쌍 생성
-  const allPairs = [];
-  for (let i = 0; i < n; i++) {
-    for (let j = i + 1; j < n; j++) {
-      allPairs.push([players[i], players[j]]);
-    }
-  }
-
-  // 2. 직전 경기 출전 선수가 연속으로 경기에 들어가지 않도록 그리디 정렬
-  const orderedPairs = [];
-  const remaining = [...allPairs];
-  const playCount = {};
-  players.forEach((p) => {
-    playCount[p] = 0;
-  });
-
-  let lastPlayers = new Set();
-  while (remaining.length > 0) {
-    let bestIdx = 0;
-    let bestScore = Infinity;
-
-    for (let idx = 0; idx < remaining.length; idx++) {
-      const [p1, p2] = remaining[idx];
-      const consecutivePenalty = (lastPlayers.has(p1) ? 100 : 0) + (lastPlayers.has(p2) ? 100 : 0);
-      const balancePenalty = (playCount[p1] + playCount[p2]) * 5;
-      const score = consecutivePenalty + balancePenalty + idx * 0.01;
-      if (score < bestScore) {
-        bestScore = score;
-        bestIdx = idx;
-      }
-    }
-
-    const picked = remaining.splice(bestIdx, 1)[0];
-    orderedPairs.push(picked);
-    playCount[picked[0]] += 1;
-    playCount[picked[1]] += 1;
-    lastPlayers = new Set(picked);
-  }
-
-  // 3. 각 경기별 심판 자동 배정 (출전자 제외, 직전/다음 경기 출전자 가급적 제외, 심판 횟수 균등 배분)
-  const refCount = {};
-  players.forEach((p) => {
-    refCount[p] = 0;
-  });
-
-  return orderedPairs.map(([p1, p2], idx) => {
-    let assignedRef = '-';
-    if (n >= 3) {
-      const prevPair = idx > 0 ? orderedPairs[idx - 1] : [];
-      const nextPair = idx + 1 < orderedPairs.length ? orderedPairs[idx + 1] : [];
-      const candidates = players.filter((p) => p !== p1 && p !== p2);
-
-      candidates.sort((a, b) => {
-        const busyA = (prevPair.includes(a) ? 2 : 0) + (nextPair.includes(a) ? 2 : 0);
-        const busyB = (prevPair.includes(b) ? 2 : 0) + (nextPair.includes(b) ? 2 : 0);
-        const scoreA = refCount[a] * 10 + busyA;
-        const scoreB = refCount[b] * 10 + busyB;
-        return scoreA - scoreB;
-      });
-
-      assignedRef = candidates[0];
-      refCount[assignedRef] += 1;
-    }
-
-    return {
-      id: `m_${idx + 1}_${p1}_${p2}`,
-      matchNum: idx + 1,
-      p1,
-      p2,
-      s1: '',
-      s2: '',
-      ref: assignedRef,
-      completed: false
-    };
-  });
-}
-
-// ==========================================
-// 🔄 화면 5: 리그전 (조별 예선)
-// ==========================================
-function LeagueScreen({ setScreen }) {
-  const { t, locale } = useContext(TranslationContext);
-  const { isAdmin, canScore } = useContext(AuthContext);
-  const {
-    globalPlayers,
-    leagueSessions,
-    updateLeagueSessions,
-    updateLeagueMatchScore,
-    rankingSystem,
-    updateRankingSystem,
-    savedTemplates,
-    updateSavedTemplates
-  } = useContext(TournamentContext);
-
-  const [activeGroupId, setActiveGroupId] = useState('g1');
-  const [viewMode, setViewMode] = useState('auto'); // 'auto' | 'setup' | 'board'
-  const [isColorMode, setIsColorMode] = useState(true);
-  const [sortMode, setSortMode] = useState('order'); // 'order' | 'name' | 'class'
-  const [dbSearchQuery, setDbSearchQuery] = useState('');
-
-  // 모달 상태
-  const [showAddGroupModal, setShowAddGroupModal] = useState(false);
-  const [newGroupName, setNewGroupName] = useState('');
-
-  const [showSaveListModal, setShowSaveListModal] = useState(false);
-  const [saveListName, setSaveListName] = useState('');
-
-  const [showLoadListModal, setShowLoadListModal] = useState(false);
-  const [showTieBreakerModal, setShowTieBreakerModal] = useState(false);
-  const [showSummaryModal, setShowSummaryModal] = useState(false);
-  const [showExportModal, setShowExportModal] = useState(false);
-
-  // 이미지 캡처용 Refs
-  const matrixCaptureRef = useRef(null);
-  const standingsCaptureRef = useRef(null);
-  const allScorecardsCaptureRef = useRef(null);
-  const summaryCaptureRef = useRef(null);
-  const individualCardRefs = useRef({});
-
-  const sessions = Array.isArray(leagueSessions) ? leagueSessions : [];
-  const activeGroup = useMemo(() => {
-    if (sessions.length === 0) return null;
-    return sessions.find((g) => g.id === activeGroupId) || sessions[0];
-  }, [sessions, activeGroupId]);
+const LeagueMatchCard = React.memo(({ matchInfo, idx, updateScore, isColorMode, canScore }) => {
+  const { t } = useContext(TranslationContext);
+  const [localS1, setLocalS1] = useState(matchInfo.s1);
+  const [localS2, setLocalS2] = useState(matchInfo.s2);
 
   useEffect(() => {
-    if (sessions.length > 0 && !sessions.some((g) => g.id === activeGroupId)) {
-      setActiveGroupId(sessions[0].id);
-    }
-  }, [sessions, activeGroupId]);
+    setLocalS1(matchInfo.s1);
+    setLocalS2(matchInfo.s2);
+  }, [matchInfo.s1, matchInfo.s2]);
 
-  const hasMatches = Boolean(activeGroup && Array.isArray(activeGroup.matches) && activeGroup.matches.length > 0);
-  const isLocked = Boolean(activeGroup?.isLocked);
+  const handleBlur1 = () => {
+    if (!canScore) return;
+    let val1 = localS1;
+    let val2 = localS2;
+    if (val1 === '' && val2 !== '') {
+      val1 = '0';
+      setLocalS1('0');
+    }
+    updateScore(matchInfo.id, val1, val2);
+  };
+
+  const handleBlur2 = () => {
+    if (!canScore) return;
+    let val1 = localS1;
+    let val2 = localS2;
+    if (val2 === '' && val1 !== '') {
+      val2 = '0';
+      setLocalS2('0');
+    }
+    updateScore(matchInfo.id, val1, val2);
+  };
+
+  const adjustScore = (player, delta) => {
+    if (!canScore) return;
+    if (player === 1) {
+      const current = parseInt(localS1 || '0', 10);
+      const next = Math.max(0, current + delta).toString();
+      setLocalS1(next);
+      updateScore(matchInfo.id, next, localS2);
+    } else {
+      const current = parseInt(localS2 || '0', 10);
+      const next = Math.max(0, current + delta).toString();
+      setLocalS2(next);
+      updateScore(matchInfo.id, localS1, next);
+    }
+  };
+
+  return (
+    <View style={styles.leagueMatchCard}>
+      <Text style={styles.matchInfo}>{t('matchNumber', { num: idx + 1, ref: matchInfo.referee || matchInfo.ref || '-' })}</Text>
+
+      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+        <View style={{ flex: 1, alignItems: 'flex-end', paddingRight: 8 }}>
+          <Text
+            style={[
+              styles.leagueMatchPlayer,
+              { color: getColorForPlayer(matchInfo.p1, isColorMode), textAlign: 'right' }
+            ]}
+            numberOfLines={2}
+          >
+            {matchInfo.p1}
+          </Text>
+        </View>
+
+        <View style={{ flexDirection: 'row', alignItems: 'center', flexShrink: 0 }}>
+          <View style={styles.scoreControl}>
+            {canScore && (
+              <TouchableOpacity style={styles.scoreBtn} onPress={() => adjustScore(1, -1)}>
+                <Text style={styles.scoreBtnText}>-</Text>
+              </TouchableOpacity>
+            )}
+            <TextInput
+              style={[
+                styles.scoreInput,
+                !canScore && { borderBottomWidth: 0, backgroundColor: '#f5f5f5', borderRadius: 6, paddingVertical: 4 }
+              ]}
+              keyboardType="numeric"
+              maxLength={3}
+              placeholder="0"
+              placeholderTextColor="#ccc"
+              editable={canScore}
+              value={localS1}
+              onChangeText={(v) => {
+                if (!canScore) return;
+                const cleaned = v.replace(/[^0-9]/g, '');
+                setLocalS1(cleaned);
+                updateScore(matchInfo.id, cleaned, localS2);
+              }}
+              onBlur={handleBlur1}
+            />
+            {canScore && (
+              <TouchableOpacity
+                style={[styles.scoreBtn, { backgroundColor: '#eef2f6', borderColor: '#1A73E8' }]}
+                onPress={() => adjustScore(1, 1)}
+              >
+                <Text style={[styles.scoreBtnText, { color: '#1A73E8' }]}>+</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+
+          <Text style={{ marginHorizontal: 6, color: '#888', fontWeight: 'bold' }}>:</Text>
+
+          <View style={styles.scoreControl}>
+            {canScore && (
+              <TouchableOpacity style={styles.scoreBtn} onPress={() => adjustScore(2, -1)}>
+                <Text style={styles.scoreBtnText}>-</Text>
+              </TouchableOpacity>
+            )}
+            <TextInput
+              style={[
+                styles.scoreInput,
+                !canScore && { borderBottomWidth: 0, backgroundColor: '#f5f5f5', borderRadius: 6, paddingVertical: 4 }
+              ]}
+              keyboardType="numeric"
+              maxLength={3}
+              placeholder="0"
+              placeholderTextColor="#ccc"
+              editable={canScore}
+              value={localS2}
+              onChangeText={(v) => {
+                if (!canScore) return;
+                const cleaned = v.replace(/[^0-9]/g, '');
+                setLocalS2(cleaned);
+                updateScore(matchInfo.id, localS1, cleaned);
+              }}
+              onBlur={handleBlur2}
+            />
+            {canScore && (
+              <TouchableOpacity
+                style={[styles.scoreBtn, { backgroundColor: '#eef2f6', borderColor: '#1A73E8' }]}
+                onPress={() => adjustScore(2, 1)}
+              >
+                <Text style={[styles.scoreBtnText, { color: '#1A73E8' }]}>+</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+
+        <View style={{ flex: 1, alignItems: 'flex-start', paddingLeft: 8 }}>
+          <Text
+            style={[
+              styles.leagueMatchPlayer,
+              { color: getColorForPlayer(matchInfo.p2, isColorMode), textAlign: 'left' }
+            ]}
+            numberOfLines={2}
+          >
+            {matchInfo.p2}
+          </Text>
+        </View>
+      </View>
+    </View>
+  );
+});
+
+function LeagueScreen({ setScreen }) {
+  const { t } = useContext(TranslationContext);
+  const { isAdmin, isScorer, canScore } = useContext(AuthContext);
+  const {
+    globalPlayers,
+    leagueSessions: sessions,
+    updateLeagueSessions: setSessions,
+    updateLeagueMatchScore,
+    rankingSystem,
+    updateRankingSystem: setRankingSystem,
+    savedTemplates,
+    updateSavedTemplates: setSavedTemplates
+  } = useContext(TournamentContext);
+
+  const [activeSessionId, setActiveSessionId] = useState(sessions[0]?.id || null);
+  const [viewMode, setViewMode] = useState('auto'); // 'auto' | 'setup' | 'board'
+  const [clubFilter, setClubFilter] = useState(null);
+
+  const [scoreSort, setScoreSort] = useState('default');
+  const [isColorMode, setIsColorMode] = useState(false);
+  const [sessionNameInput, setSessionNameInput] = useState('');
+  const [isAddSessionModal, setIsAddSessionModal] = useState(false);
+
+  const [isSummaryModal, setIsSummaryModal] = useState(false);
+  const [isLeagueSaveModal, setIsLeagueSaveModal] = useState(false);
+  const [isTieBreakerModal, setIsTieBreakerModal] = useState(false);
+
+  const gridCaptureRef = useRef();
+  const standingsCaptureRef = useRef();
+  const printableScorecardsRef = useRef();
+  const summaryCaptureRef = useRef();
+  const individualScorecardRefs = useRef({});
+
+  useEffect(() => {
+    if (sessions.length > 0 && !sessions.some((s) => s.id === activeSessionId)) {
+      setActiveSessionId(sessions[0].id);
+    }
+  }, [sessions, activeSessionId]);
+
+  const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0];
+  const leaguePlayers = activeSession?.players || [];
+  const matches = activeSession?.matches || [];
+  const tieBreakers = activeSession?.tieBreakers || {};
+  const isBracketLocked = matches.length > 0;
 
   const effectiveView = useMemo(() => {
     if (!isAdmin) return 'board';
     if (viewMode === 'setup') return 'setup';
     if (viewMode === 'board') return 'board';
-    return hasMatches ? 'board' : 'setup';
-  }, [isAdmin, viewMode, hasMatches]);
+    return matches.length > 0 ? 'board' : 'setup';
+  }, [isAdmin, viewMode, matches.length]);
 
-  // 공용 선수 DB 정규화 목록
-  const normalizedGlobalPlayers = useMemo(() => {
-    return sortPlayers(globalPlayers || []).map((item) => {
-      if (typeof item === 'string') return { name: item, club: DEFAULT_CLUB_KEY };
-      return { name: item.name, club: item.club || DEFAULT_CLUB_KEY };
-    });
+  const clubs = useMemo(() => {
+    const set = new Set(globalPlayers.map((p) => p.club || DEFAULT_CLUB_KEY));
+    return [...set].sort();
   }, [globalPlayers]);
 
-  // 현재 조에 아직 포함되지 않은 선택 가능 선수 목록
-  const availablePlayersForGroup = useMemo(() => {
-    const selectedSet = new Set(activeGroup?.players || []);
-    const q = dbSearchQuery.trim().toLowerCase();
-    return normalizedGlobalPlayers.filter((p) => {
-      if (selectedSet.has(p.name)) return false;
-      if (!q) return true;
-      const clubLabel = getDisplayClubName(p.club, t).toLowerCase();
-      return p.name.toLowerCase().includes(q) || clubLabel.includes(q);
-    });
-  }, [normalizedGlobalPlayers, activeGroup, dbSearchQuery, t]);
+  const availablePlayers = useMemo(() => {
+    const allAssignedNormals = sessions.flatMap((s) => s.players || []).map(normalizeName);
+    const filteredObjs = globalPlayers
+      .filter((p) => !allAssignedNormals.includes(normalizeName(p.name)))
+      .filter((p) => !clubFilter || p.club === clubFilter);
+    return sortPlayers(filteredObjs).map((p) => p.name);
+  }, [globalPlayers, sessions, clubFilter]);
 
-  // 특정 조 업데이트 헬퍼
-  const updateSingleGroup = useCallback(
-    (groupId, updaterFn) => {
-      const next = sessions.map((g) => {
-        if (g.id !== groupId) return g;
-        return typeof updaterFn === 'function' ? updaterFn(g) : { ...g, ...updaterFn };
-      });
-      updateLeagueSessions(next);
-    },
-    [sessions, updateLeagueSessions]
-  );
-
-  // 새 조 추가
-  const handleAddGroup = () => {
+  const addPlayer = (name) => {
     if (!isAdmin) return;
-    const trimmed = newGroupName.trim();
-    if (!trimmed) {
-      Alert.alert(t('notice'), t('enterName'));
+    if (isBracketLocked) {
+      showNotice(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
       return;
     }
-    const newId = `g_${Date.now()}`;
-    const nextGroup = {
-      id: newId,
-      name: trimmed,
-      players: [],
-      matches: [],
-      tieBreakers: {},
-      isLocked: false
-    };
-    updateLeagueSessions([...sessions, nextGroup]);
-    setActiveGroupId(newId);
+    const updated = sessions.map((s) => {
+      if (s.id !== activeSession.id) return s;
+      if (s.players.includes(name)) return s;
+      const newPlayers = [...s.players, name];
+      const sorted = sortPlayers(
+        newPlayers.map((n) => globalPlayers.find((p) => p.name === n) || { name: n, club: DEFAULT_CLUB_KEY })
+      ).map((p) => p.name);
+      return { ...s, players: sorted };
+    });
+    setSessions(updated);
+  };
+
+  const removePlayer = (name) => {
+    if (!isAdmin) return;
+    if (isBracketLocked) {
+      showNotice(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
+      return;
+    }
+    const updated = sessions.map((s) => {
+      if (s.id === activeSession.id) {
+        return { ...s, players: s.players.filter((p) => p !== name), matches: [] };
+      }
+      return s;
+    });
+    setSessions(updated);
+  };
+
+  const addNewSession = () => {
+    if (!isAdmin) return;
+    const sName = sessionNameInput.trim() || `${sessions.length + 1}조`;
+    const newS = { id: Date.now().toString(), name: sName, players: [], matches: [], tieBreakers: {} };
+    const updated = [...sessions, newS];
+    setSessions(updated);
+    setActiveSessionId(newS.id);
     setViewMode('setup');
-    setNewGroupName('');
-    setShowAddGroupModal(false);
+    setIsAddSessionModal(false);
+    setSessionNameInput('');
   };
 
-  // 조 삭제
-  const handleDeleteGroup = (targetGroup) => {
-    if (!isAdmin || !targetGroup || sessions.length <= 1) return;
-    if (targetGroup.isLocked) {
-      Alert.alert(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
+  const deleteActiveSession = () => {
+    if (!isAdmin) return;
+    if (isBracketLocked) {
+      showNotice(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
       return;
     }
-    const doRemove = () => {
-      const remaining = sessions.filter((g) => g.id !== targetGroup.id);
-      updateLeagueSessions(remaining);
-      if (activeGroupId === targetGroup.id && remaining.length > 0) {
-        setActiveGroupId(remaining[0].id);
-      }
-    };
-
+    if (sessions.length <= 1) {
+      showNotice(t('error'), '최소 1개의 조는 있어야 합니다.');
+      return;
+    }
     if (Platform.OS === 'web') {
-      if (window.confirm(`[${targetGroup.name}] 조를 삭제하시겠습니까?`)) {
-        doRemove();
+      if (window.confirm(`'${activeSession.name}'를 삭제하시겠습니까?`)) {
+        const updated = sessions.filter((s) => s.id !== activeSession.id);
+        setSessions(updated);
+        setActiveSessionId(updated[0].id);
       }
     } else {
-      Alert.alert(t('delGroup'), `[${targetGroup.name}] 조를 삭제하시겠습니까?`, [
+      Alert.alert(t('delGroup'), `'${activeSession.name}'를 삭제하시겠습니까?`, [
         { text: t('cancel'), style: 'cancel' },
-        { text: t('delete'), style: 'destructive', onPress: doRemove }
-      ]);
-    }
-  };
-
-  // 선수 조 편성 추가/제거
-  const handleTogglePlayerInGroup = (playerName) => {
-    if (!isAdmin || !activeGroup) return;
-    if (isLocked) {
-      Alert.alert(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
-      return;
-    }
-    const currentList = activeGroup.players || [];
-    if (currentList.includes(playerName)) {
-      updateSingleGroup(activeGroup.id, {
-        players: currentList.filter((p) => p !== playerName)
-      });
-    } else {
-      if (currentList.length >= 20) {
-        Alert.alert(t('notice'), t('leagueMaxError'));
-        return;
-      }
-      updateSingleGroup(activeGroup.id, {
-        players: [...currentList, playerName]
-      });
-    }
-  };
-
-  // 현재 조 명단 템플릿 저장
-  const handleSaveRosterTemplate = () => {
-    if (!isAdmin || !activeGroup) return;
-    const currentPlayers = activeGroup.players || [];
-    if (currentPlayers.length === 0) {
-      Alert.alert(t('notice'), t('saveListEmpty'));
-      return;
-    }
-    const list = Array.isArray(savedTemplates) ? savedTemplates : [];
-    if (list.length >= 10) {
-      Alert.alert(t('notice'), t('saveListMax'));
-      return;
-    }
-    const title = saveListName.trim() || `${activeGroup.name} (${currentPlayers.length}명)`;
-    const nextTpl = [
-      ...list,
-      {
-        id: `tpl_${Date.now()}`,
-        name: title,
-        players: [...currentPlayers],
-        createdAt: Date.now()
-      }
-    ];
-    updateSavedTemplates(nextTpl);
-    setSaveListName('');
-    setShowSaveListModal(false);
-    Alert.alert(t('saveSuccess'), t('saveListSuccess'));
-  };
-
-  // 저장된 명단 템플릿 불러오기
-  const handleLoadRosterTemplate = (tpl) => {
-    if (!isAdmin || !activeGroup || !tpl) return;
-    if (isLocked) {
-      Alert.alert(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
-      return;
-    }
-    const applyLoad = () => {
-      updateSingleGroup(activeGroup.id, {
-        players: [...(tpl.players || [])],
-        matches: [],
-        tieBreakers: {}
-      });
-      setShowLoadListModal(false);
-      Alert.alert(t('notice'), t('loadGroupSuccess'));
-    };
-
-    if (hasMatches) {
-      if (Platform.OS === 'web') {
-        if (window.confirm(`${t('matchWarningTitle')}\n${t('matchWarningDesc')}`)) {
-          applyLoad();
+        {
+          text: t('delete'),
+          style: 'destructive',
+          onPress: () => {
+            const updated = sessions.filter((s) => s.id !== activeSession.id);
+            setSessions(updated);
+            setActiveSessionId(updated[0].id);
+          }
         }
-      } else {
-        Alert.alert(t('matchWarningTitle'), t('matchWarningDesc'), [
-          { text: t('cancel'), style: 'cancel' },
-          { text: t('apply'), style: 'destructive', onPress: applyLoad }
-        ]);
-      }
-    } else {
-      applyLoad();
-    }
-  };
-
-  // 저장된 명단 템플릿 삭제
-  const handleDeleteTemplate = (tplId) => {
-    const doDel = () => {
-      const next = (savedTemplates || []).filter((item) => item.id !== tplId);
-      updateSavedTemplates(next);
-    };
-    if (Platform.OS === 'web') {
-      if (window.confirm(t('deleteBracketMsg'))) {
-        doDel();
-      }
-    } else {
-      Alert.alert(t('deleteBracketTitle'), t('deleteBracketMsg'), [
-        { text: t('cancel'), style: 'cancel' },
-        { text: t('delete'), style: 'destructive', onPress: doDel }
       ]);
     }
   };
 
-  // 리그전 대진표 생성 및 경기 시작
-  const handleGenerateMatches = () => {
-    if (!isAdmin || !activeGroup) return;
-    if (isLocked) {
-      Alert.alert(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
-      return;
+  const createMatches = () => {
+    if (!isAdmin || isBracketLocked) return;
+    let n = leaguePlayers.length;
+    let playersList = [...leaguePlayers];
+    if (n % 2 !== 0) {
+      playersList.push('DUMMY');
+      n += 1;
     }
-    const players = activeGroup.players || [];
-    if (players.length < 3) {
-      Alert.alert(t('notice'), t('minPlayersReq'));
-      return;
+    let rounds = [];
+    let fixed = playersList[0];
+    let rotating = playersList.slice(1);
+    for (let r = 0; r < n - 1; r++) {
+      let roundMatches = [];
+      if (fixed !== 'DUMMY' && rotating[rotating.length - 1] !== 'DUMMY') {
+        roundMatches.push({ p1: fixed, p2: rotating[rotating.length - 1] });
+      }
+      for (let i = 0; i < (n - 2) / 2; i++) {
+        let p1 = rotating[i];
+        let p2 = rotating[rotating.length - 2 - i];
+        if (p1 !== 'DUMMY' && p2 !== 'DUMMY') roundMatches.push({ p1, p2 });
+      }
+      rounds.push(roundMatches);
+      rotating.unshift(rotating.pop());
     }
-    if (players.length > 20) {
-      Alert.alert(t('notice'), t('leagueMaxError'));
-      return;
+    let tempMatches = rounds.flat();
+    let finalMatches = [];
+    let lastMatchPlayers = [];
+    while (tempMatches.length > 0) {
+      let foundIndex = tempMatches.findIndex(
+        (m) => !lastMatchPlayers.includes(m.p1) && !lastMatchPlayers.includes(m.p2)
+      );
+      let match = foundIndex !== -1 ? tempMatches.splice(foundIndex, 1)[0] : tempMatches.splice(0, 1)[0];
+      finalMatches.push(match);
+      lastMatchPlayers = [match.p1, match.p2];
     }
+    let refCounts = {};
+    leaguePlayers.forEach((p) => (refCounts[p] = 0));
+    const baseTime = Date.now();
+    let scheduleWithRefs = finalMatches.map((match, idx) => {
+      let possibleRefs = leaguePlayers.filter((p) => p !== match.p1 && p !== match.p2);
+      possibleRefs = shuffleArray(possibleRefs);
+      possibleRefs.sort((a, b) => refCounts[a] - refCounts[b]);
+      const bestRef = possibleRefs[0];
+      refCounts[bestRef] += 1;
+      return { id: `LM-${baseTime}-${idx}`, orgIdx: idx, ...match, referee: bestRef, s1: '', s2: '', completed: false };
+    });
 
-    const executeGen = () => {
-      const generatedMatches = buildFairLeagueSchedule(players);
-      updateSingleGroup(activeGroup.id, {
-        matches: generatedMatches,
-        tieBreakers: {}
-      });
-      setViewMode('board');
-    };
-
-    const hasScored = (activeGroup.matches || []).some(
-      (m) => m.completed || m.s1 !== '' || m.s2 !== ''
+    const updated = sessions.map((s) =>
+      s.id === activeSession.id ? { ...s, matches: scheduleWithRefs, tieBreakers: {}, isLocked: true } : s
     );
-    if (hasScored) {
-      if (Platform.OS === 'web') {
-        if (window.confirm(`${t('matchWarningTitle')}\n${t('matchWarningDesc')}`)) {
-          executeGen();
-        }
-      } else {
-        Alert.alert(t('matchWarningTitle'), t('matchWarningDesc'), [
-          { text: t('cancel'), style: 'cancel' },
-          { text: t('apply'), style: 'destructive', onPress: executeGen }
-        ]);
-      }
-    } else {
-      executeGen();
-    }
+    setSessions(updated);
+    setViewMode('board');
   };
 
-  // 현재 조 초기화
-  const handleResetGroup = () => {
-    if (!isAdmin || !activeGroup) return;
-    if (isLocked) {
-      Alert.alert(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
+  const generateSchedule = () => {
+    if (!isAdmin) return;
+    if (isBracketLocked) {
+      showNotice(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
       return;
     }
+    if (leaguePlayers.length < 3) {
+      showNotice(t('notice'), t('minPlayersReq'));
+      return;
+    }
+    if (leaguePlayers.length > 20) {
+      showNotice(t('error'), t('leagueMaxError'));
+      return;
+    }
+    createMatches();
+  };
+
+  // 조 초기화 (초기화 시에만 기존 대진표·잠금 해제)
+  const resetMatches = () => {
+    if (!isAdmin) return;
     const doReset = () => {
-      updateSingleGroup(activeGroup.id, {
-        players: [],
-        matches: [],
-        tieBreakers: {}
-      });
+      setSessions(
+        sessions.map((s) =>
+          s.id === activeSession.id ? { ...s, players: [], matches: [], tieBreakers: {}, isLocked: false } : s
+        )
+      );
       setViewMode('setup');
     };
-
     if (Platform.OS === 'web') {
       if (window.confirm(`${t('resetAlertTitle')}\n${t('resetAlertDesc')}`)) {
         doReset();
@@ -5595,1793 +5454,1363 @@ function LeagueScreen({ setScreen }) {
     } else {
       Alert.alert(t('resetAlertTitle'), t('resetAlertDesc'), [
         { text: t('cancel'), style: 'cancel' },
-        { text: t('reset'), style: 'destructive', onPress: doReset }
+        { text: t('apply'), style: 'destructive', onPress: doReset }
       ]);
     }
   };
 
-  // 대진표 잠금 토글
-  const handleToggleLock = () => {
-    if (!isAdmin || !activeGroup) return;
-    updateSingleGroup(activeGroup.id, { isLocked: !isLocked });
-  };
-
-  // 경기별 빠른 조회 맵 (p1__VS__p2)
   const matchMap = useMemo(() => {
     const map = {};
-    (activeGroup?.matches || []).forEach((m) => {
+    matches.forEach((m) => {
       map[getMatchKey(m.p1, m.p2)] = m;
     });
     return map;
-  }, [activeGroup]);
+  }, [matches]);
 
-  // 실시간 상세 순위 계산
-  const standings = useMemo(() => {
-    if (!activeGroup) return [];
-    return calculateStandingsData(
-      activeGroup.players || [],
-      activeGroup.matches || [],
-      rankingSystem,
-      matchMap,
-      activeGroup.tieBreakers || {}
-    );
-  }, [activeGroup, rankingSystem, matchMap]);
+  const standings = useMemo(
+    () => calculateStandingsData(leaguePlayers, matches, rankingSystem, matchMap, tieBreakers),
+    [leaguePlayers, matches, rankingSystem, matchMap, tieBreakers]
+  );
 
-  // 순위 맵 (교차표 우측 순위 열 표시용)
-  const rankByPlayer = useMemo(() => {
-    const map = {};
-    standings.forEach((row) => {
-      map[row.name] = row;
+  const hasTies = useMemo(
+    () => standings.some((s, i, arr) => i > 0 && s.rank === arr[i - 1].rank),
+    [standings]
+  );
+
+  // 경기 점수 원자적 업데이트
+  const handleScoreChange = useCallback(
+    (mId, s1, s2) => {
+      if (!canScore || !activeSession) return;
+      if (typeof updateLeagueMatchScore === 'function') {
+        updateLeagueMatchScore(activeSession.id, mId, s1, s2);
+      }
+    },
+    [canScore, activeSession, updateLeagueMatchScore]
+  );
+
+  const updateTieBreaker = (playerName, priorityValue) => {
+    if (!isAdmin) return;
+    const updated = sessions.map((s) => {
+      if (s.id === activeSession.id) {
+        return { ...s, tieBreakers: { ...s.tieBreakers, [playerName]: parseInt(priorityValue, 10) || 0 } };
+      }
+      return s;
     });
-    return map;
-  }, [standings]);
-
-  // 동률 발생 여부 확인 (동일 rank가 2명 이상 존재하는지 검사)
-  const tiedPlayers = useMemo(() => {
-    const rankCounts = {};
-    standings.forEach((row) => {
-      rankCounts[row.rank] = (rankCounts[row.rank] || 0) + 1;
-    });
-    return standings.filter((row) => rankCounts[row.rank] > 1);
-  }, [standings]);
-
-  // 교차표 표시용 선수 순서 정렬 ('order' | 'name' | 'class')
-  const displayPlayersOrder = useMemo(() => {
-    const base = [...(activeGroup?.players || [])];
-    if (sortMode === 'name') {
-      return base.sort((a, b) => {
-        const cleanA = a.replace(/^\d+/, '');
-        const cleanB = b.replace(/^\d+/, '');
-        return cleanA.localeCompare(cleanB, 'ko');
-      });
-    }
-    if (sortMode === 'class') {
-      return sortPlayers(base);
-    }
-    return base;
-  }, [activeGroup, sortMode]);
-
-  // 점수 입력 핸들러 (원자적 병합 저장 호출)
-  const handleScoreChange = (match, side, rawVal) => {
-    if (!canScore || !activeGroup || isLocked) return;
-    const cleaned = rawVal.replace(/[^0-9]/g, '').slice(0, 2);
-    const nextS1 = side === 's1' ? cleaned : match.s1;
-    const nextS2 = side === 's2' ? cleaned : match.s2;
-    updateLeagueMatchScore(activeGroup.id, match.id, nextS1, nextS2);
+    setSessions(updated);
   };
 
-  // 동률 우선순위 지정
-  const handleSetTieBreakerPriority = (playerName, priorityNum) => {
-    if (!isAdmin || !activeGroup || isLocked) return;
-    const nextTb = { ...(activeGroup.tieBreakers || {}) };
-    if (priorityNum <= 0) {
-      delete nextTb[playerName];
+  const displayedMatches = useMemo(() => {
+    let list = [...matches];
+    if (scoreSort === 'name') {
+      list.sort((a, b) => a.p1.localeCompare(b.p1));
+    } else if (scoreSort === 'class') {
+      list.sort((a, b) => extractNumber(a.p1) - extractNumber(b.p1));
     } else {
-      nextTb[playerName] = priorityNum;
+      list.sort((a, b) => (a.orgIdx ?? 0) - (b.orgIdx ?? 0));
     }
-    updateSingleGroup(activeGroup.id, { tieBreakers: nextTb });
-  };
+    return list;
+  }, [matches, scoreSort]);
 
-  // 뷰 이미지 저장 유틸 (웹 다운로드 / 모바일 갤러리 저장)
-  const saveSingleRefAsImage = async (targetRef, filePrefix) => {
+  const playerIndexMap = useMemo(() => {
+    const map = {};
+    leaguePlayers.forEach((p, idx) => (map[p] = idx + 1));
+    return map;
+  }, [leaguePlayers]);
+
+  const matchSequenceText = useMemo(() => {
+    return [...matches]
+      .sort((a, b) => (a.orgIdx ?? 0) - (b.orgIdx ?? 0))
+      .map((m) => `${playerIndexMap[m.p1]}-${playerIndexMap[m.p2]}`)
+      .join(', ');
+  }, [matches, playerIndexMap]);
+
+  const captureAndSaveImage = async (targetRef) => {
     try {
+      if (!targetRef?.current) return;
+      Keyboard.dismiss();
+      const localUri = await captureRef(targetRef, { format: 'png', quality: 0.85 });
+
       if (Platform.OS === 'web') {
-        const uri = await captureRef(targetRef, { format: 'png', quality: 1 });
         const link = document.createElement('a');
-        link.href = uri;
-        link.download = `${filePrefix}_${Date.now()}.png`;
+        link.href = localUri;
+        link.download = `리그전_${activeSession?.name || '결과'}_${Date.now()}.png`;
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
+      } else {
+        const { status } = await MediaLibrary.requestPermissionsAsync(true);
+        if (status !== 'granted') {
+          Alert.alert(t('needPermission'), t('permissionDesc'));
+          return;
+        }
+        await MediaLibrary.saveToLibraryAsync(localUri);
         Alert.alert(t('saveSuccess'), t('saveImageSuccess'));
-        return;
       }
-
-      const { status } = await MediaLibrary.requestPermissionsAsync();
-      if (status !== 'granted') {
-        Alert.alert(t('needPermission'), t('permissionDesc'));
-        return;
-      }
-      const uri = await captureRef(targetRef, { format: 'png', quality: 1 });
-      await MediaLibrary.saveToLibraryAsync(uri);
-      Alert.alert(t('saveSuccess'), t('saveImageSuccess'));
-    } catch (e) {
-      console.error('League image capture error:', e);
-      Alert.alert(t('error'), t('saveFailed'));
+    } catch (error) {
+      showNotice(t('error'), t('saveFailed'));
     }
   };
 
-  // 개별 경기 심판 기록지 1장씩 일괄 저장
-  const handleSaveIndividualScorecards = async () => {
-    const matches = activeGroup?.matches || [];
-    if (matches.length === 0) {
-      Alert.alert(t('notice'), t('noMatchToSave'));
-      return;
-    }
-
+  const captureAndSaveIndividualImages = async () => {
     try {
+      Keyboard.dismiss();
+      setIsLeagueSaveModal(false);
+
       if (Platform.OS !== 'web') {
-        const { status } = await MediaLibrary.requestPermissionsAsync();
+        const { status } = await MediaLibrary.requestPermissionsAsync(true);
         if (status !== 'granted') {
           Alert.alert(t('needPermission'), t('permissionDesc'));
           return;
         }
       }
 
-      let savedCount = 0;
-      for (let i = 0; i < matches.length; i++) {
-        const m = matches[i];
-        const cardRef = individualCardRefs.current[m.id];
-        if (!cardRef) continue;
-        const uri = await captureRef(cardRef, { format: 'png', quality: 1 });
+      let successCount = 0;
+      for (let i = 0; i < displayedMatches.length; i++) {
+        const m = displayedMatches[i];
+        const targetRef = individualScorecardRefs.current[m.id];
+        if (!targetRef) continue;
+        const localUri = await captureRef(targetRef, { format: 'png', quality: 0.85 });
+
         if (Platform.OS === 'web') {
           const link = document.createElement('a');
-          link.href = uri;
-          link.download = `${activeGroup.name}_제${m.matchNum || i + 1}경기_기록지.png`;
+          link.href = localUri;
+          link.download = `기록지_${activeSession?.name}_${i + 1}경기_${m.p1}_vs_${m.p2}.png`;
           document.body.appendChild(link);
           link.click();
           document.body.removeChild(link);
+          await new Promise((res) => setTimeout(res, 250));
         } else {
-          await MediaLibrary.saveToLibraryAsync(uri);
+          await MediaLibrary.saveToLibraryAsync(localUri);
         }
-        savedCount += 1;
+        successCount++;
       }
 
-      setShowExportModal(false);
-      Alert.alert(t('saveSuccess'), t('individualSaveDone', { count: savedCount }));
-    } catch (e) {
-      console.error('Individual scorecards save error:', e);
-      Alert.alert(t('error'), t('saveFailed'));
+      showNotice(t('saveSuccess'), t('individualSaveDone', { count: successCount }));
+    } catch (error) {
+      showNotice(t('error'), t('saveFailed'));
     }
   };
 
-  // 현재 조 순위 텍스트 공유/복사
-  const handleShareLeagueStandings = async () => {
-    if (!activeGroup || standings.length === 0) return;
-    const lines = standings
-      .map((row) =>
-        t('leagueRankLine', {
-          rank: row.rank,
-          name: row.name,
-          win: row.win,
-          lose: row.lose,
-          pts: row.scoreSum
-        })
-      )
+  const handleSaveProgress = () => {
+    Keyboard.dismiss();
+    setSessions([...sessions]);
+    showNotice(t('notice'), t('saveProgressMsg'));
+  };
+
+  const shareStandings = () => {
+    if (leaguePlayers.length === 0) return;
+    const mappedText = standings
+      .map((s) => t('leagueRankLine', { rank: s.rank, name: s.name, win: s.win, lose: s.lose, pts: s.scoreSum }))
       .join('\n');
-    const textBody = t('leagueResultText', { groupName: activeGroup.name, text: lines });
+    const msg = t('leagueResultText', { groupName: activeSession?.name || '', text: mappedText });
 
-    setShowExportModal(false);
-    if (Platform.OS === 'web') {
-      try {
-        if (navigator?.clipboard?.writeText) {
-          await navigator.clipboard.writeText(textBody);
-        }
-        Alert.alert(t('exportSuccess'), textBody);
-      } catch (e) {
-        Alert.alert(activeGroup.name, textBody);
-      }
+    if (Platform.OS === 'web' && !navigator.share) {
+      navigator.clipboard?.writeText(msg);
+      showNotice('알림', '결과가 클립보드에 복사되었습니다.');
     } else {
-      try {
-        await Share.share({ message: textBody });
-      } catch (e) {}
+      Share.share({ message: msg });
     }
   };
 
-  if (!activeGroup) {
+  const saveTemplate = () => {
+    if (!isAdmin) return;
+    if (leaguePlayers.length === 0) {
+      showNotice(t('notice'), t('saveListEmpty'));
+      return;
+    }
+    if (savedTemplates.length >= 10) {
+      showNotice(t('warning'), t('saveListMax'));
+      return;
+    }
+    const newTemplate = { id: Date.now().toString(), players: [...leaguePlayers] };
+    setSavedTemplates([...savedTemplates, newTemplate]);
+    showNotice(t('saveSuccess'), t('saveListSuccess'));
+  };
+
+  const loadTemplate = (players) => {
+    if (!isAdmin) return;
+    if (isBracketLocked) {
+      showNotice(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
+      return;
+    }
+    const sorted = sortPlayers(
+      players.map((n) => globalPlayers.find((p) => p.name === n) || { name: n, club: DEFAULT_CLUB_KEY })
+    ).map((p) => p.name);
+
+    setSessions(
+      sessions.map((s) => {
+        if (s.id === activeSession.id) return { ...s, players: sorted, matches: [] };
+        return s;
+      })
+    );
+    showNotice(t('notice'), t('loadGroupSuccess'));
+  };
+
+  const deleteTemplate = (id) => {
+    if (!isAdmin) return;
+    setSavedTemplates(savedTemplates.filter((tpl) => tpl.id !== id));
+  };
+
+  const renderGridBoard = useMemo(() => {
+    const statsMap = {};
+    standings.forEach((s) => {
+      statsMap[s.name] = s;
+    });
+    const gridWidth = 90 + leaguePlayers.length * 65 + 50 + 70;
+
+    return (
+      <View style={styles.gridContainer}>
+        <ScrollView horizontal style={{ width: '100%' }} showsHorizontalScrollIndicator={false}>
+          <View
+            ref={gridCaptureRef}
+            collapsable={false}
+            style={{ backgroundColor: '#fcfcfc', paddingHorizontal: 5, paddingVertical: 15, alignSelf: 'flex-start' }}
+          >
+            <Text style={[styles.captureTitle, { marginBottom: 20, textAlign: 'left', width: gridWidth, paddingLeft: 5 }]}>
+              {t('leagueBoardTitle', { groupName: activeSession?.name || '' })}
+            </Text>
+
+            <View>
+              <View style={styles.row}>
+                <View style={[styles.cell, styles.headerCell, { width: 90 }]}>
+                  <Text style={styles.headerText}>{t('player')}</Text>
+                </View>
+                {leaguePlayers.map((p, i) => (
+                  <View key={`h-${p}`} style={[styles.cell, styles.headerCell]}>
+                    <Text style={[styles.headerText, { color: getColorForPlayer(p, isColorMode) }]}>
+                      {i + 1}. {p}
+                    </Text>
+                  </View>
+                ))}
+                <View style={[styles.cell, styles.headerCell, { width: 50, backgroundColor: '#eef2f6' }]}>
+                  <Text style={[styles.headerText, { color: '#1A73E8' }]}>{t('totalPoints')}</Text>
+                </View>
+                <View style={[styles.cell, styles.headerCell, { width: 70, backgroundColor: '#eef2f6' }]}>
+                  <Text style={[styles.headerText, { color: '#555' }]}>비고</Text>
+                </View>
+              </View>
+
+              {leaguePlayers.map((rowPlayer, r) => {
+                const playerStats = statsMap[rowPlayer];
+                const totalScore = playerStats ? playerStats.scoreSum : 0;
+                return (
+                  <View key={`r-${r}`} style={styles.row}>
+                    <View style={[styles.cell, styles.labelCell, { width: 90 }]}>
+                      <Text style={[styles.labelText, { color: getColorForPlayer(rowPlayer, isColorMode) }]}>
+                        {r + 1}. {rowPlayer}
+                      </Text>
+                    </View>
+                    {leaguePlayers.map((colPlayer, c) => {
+                      const match = matchMap[getMatchKey(rowPlayer, colPlayer)];
+                      const isSelf = rowPlayer === colPlayer;
+                      let displayScore = '';
+                      if (!isSelf && match?.completed) {
+                        displayScore = match.p1 === rowPlayer ? match.s1 || '0' : match.s2 || '0';
+                      }
+                      return (
+                        <View key={`c-${c}`} style={[styles.cell, isSelf && { backgroundColor: '#eee' }]}>
+                          {!isSelf && match?.completed && <Text style={styles.gridScore}>{displayScore}</Text>}
+                        </View>
+                      );
+                    })}
+                    <View style={[styles.cell, { width: 50, backgroundColor: '#f8f9fa' }]}>
+                      <Text style={[styles.gridScore, { color: '#333' }]}>{totalScore}</Text>
+                    </View>
+                    <View style={[styles.cell, { width: 70, backgroundColor: '#fff' }]} />
+                  </View>
+                );
+              })}
+            </View>
+
+            <View style={{ width: gridWidth, marginTop: 15, paddingHorizontal: 5 }}>
+              <Text style={{ fontSize: 11, color: '#666', lineHeight: 18 }}>
+                <Text style={{ fontWeight: 'bold' }}>{t('matchOrder')}</Text> {matchSequenceText}
+              </Text>
+            </View>
+          </View>
+        </ScrollView>
+      </View>
+    );
+  }, [leaguePlayers, matchMap, standings, t, isColorMode, matchSequenceText, activeSession?.name]);
+
+  // ==========================================
+  // 1) 실시간 리그전 현황판 (관전자·진행자·대진표 생성 완료된 운영자)
+  // ==========================================
+  if (effectiveView === 'board') {
     return (
       <View style={styles.screenContainer}>
         <View style={styles.header}>
-          <TouchableOpacity onPress={() => setScreen('Home')}>
-            <Text style={styles.backBtn}>{t('backToMain')}</Text>
-          </TouchableOpacity>
-          <Text style={styles.headerTitle}>{t('leagueTitle')}</Text>
-          <View style={{ width: 50 }} />
-        </View>
-      </View>
-    );
-  }
-
-  return (
-    <View style={styles.screenContainer}>
-      {/* 상단 헤더 */}
-      <View style={styles.header}>
-        <TouchableOpacity onPress={() => setScreen('Home')}>
-          <Text style={styles.backBtn}>{t('backToMain')}</Text>
-        </TouchableOpacity>
-        <Text style={[styles.headerTitle, { flexShrink: 1 }]} numberOfLines={1}>
-          {effectiveView === 'setup'
-            ? t('prelimSetup')
-            : t('boardTitle', { groupName: activeGroup.name })}
-        </Text>
-        <View style={{ flexDirection: 'row', gap: 6 }}>
-          {isAdmin && effectiveView === 'setup' && hasMatches && (
-            <TouchableOpacity
-              onPress={() => setViewMode('board')}
-              style={{ backgroundColor: '#1A73E8', paddingVertical: 6, paddingHorizontal: 10, borderRadius: 8 }}
-            >
-              <Text style={{ color: '#fff', fontWeight: 'bold', fontSize: 12 }}>
-                {t('enterBoardBtn', { groupName: activeGroup.name })}
-              </Text>
+          {isAdmin ? (
+            <TouchableOpacity onPress={() => setViewMode('setup')}>
+              <Text style={styles.backBtn}>{t('backToSetup')}</Text>
+            </TouchableOpacity>
+          ) : (
+            <TouchableOpacity onPress={() => setScreen('Home')}>
+              <Text style={styles.backBtn}>{t('backToMain')}</Text>
             </TouchableOpacity>
           )}
-          {isAdmin && effectiveView === 'board' && (
-            <TouchableOpacity
-              onPress={() => {
-                if (isLocked) {
-                  Alert.alert(t('bracketLockedAlertTitle'), t('bracketLockedAlertDesc'));
-                  return;
-                }
-                setViewMode('setup');
-              }}
-              style={{ backgroundColor: '#eef2f6', paddingVertical: 6, paddingHorizontal: 10, borderRadius: 8 }}
-            >
-              <Text style={{ color: '#1A73E8', fontWeight: 'bold', fontSize: 12 }}>{t('backToSetup')}</Text>
+          <Text style={styles.headerTitle}>
+            {t('prelimBoard', { groupName: activeSession?.name || '' })}{' '}
+            {isScorer ? '(진행자)' : !isAdmin ? '(관전)' : ''}
+          </Text>
+          {canScore ? (
+            <TouchableOpacity onPress={handleSaveProgress}>
+              <Text style={[styles.backBtn, { color: '#34A853' }]}>{t('saveProgress')}</Text>
             </TouchableOpacity>
+          ) : (
+            <View style={{ width: 50 }} />
           )}
         </View>
-      </View>
 
-      {/* 조 선택 탭 바 */}
-      <View style={{ backgroundColor: '#fff', borderBottomWidth: 1, borderColor: '#e0e0e0' }}>
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 9, gap: 8, alignItems: 'center' }}
-        >
-          {sessions.map((g) => {
-            const isCurr = g.id === activeGroup.id;
-            return (
+        {/* 상단 조 탭 */}
+        <View style={styles.sessionTabContainer}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{ alignItems: 'center', paddingHorizontal: 15 }}
+          >
+            {sessions.map((s) => (
               <TouchableOpacity
-                key={g.id}
+                key={s.id}
+                style={[styles.sessionTab, activeSession?.id === s.id && styles.sessionTabActive]}
                 onPress={() => {
-                  setActiveGroupId(g.id);
+                  setActiveSessionId(s.id);
                   setViewMode('auto');
                 }}
-                style={[styles.groupTabBtn, isCurr && styles.groupTabBtnActive]}
               >
-                <Text style={[styles.groupTabText, isCurr && styles.groupTabTextActive]}>
-                  {g.isLocked ? '🔒 ' : ''}{g.name} ({(g.players || []).length})
+                <Text style={[styles.sessionTabText, activeSession?.id === s.id && styles.sessionTabTextActive]}>
+                  {s.name}
                 </Text>
               </TouchableOpacity>
-            );
-          })}
-
-          {isAdmin && (
-            <TouchableOpacity
-              onPress={() => {
-                setNewGroupName('');
-                setShowAddGroupModal(true);
-              }}
-              style={[styles.groupTabBtn, { backgroundColor: '#e8f0fe', borderColor: '#1A73E8' }]}
-            >
-              <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#1A73E8' }}>{t('addGroup')}</Text>
+            ))}
+            <TouchableOpacity style={styles.summaryBtn} onPress={() => setIsSummaryModal(true)}>
+              <Text style={styles.summaryBtnText}>{t('summaryBtn')}</Text>
             </TouchableOpacity>
-          )}
-
-          <TouchableOpacity
-            onPress={() => setShowSummaryModal(true)}
-            style={[styles.groupTabBtn, { backgroundColor: '#fff8e1', borderColor: '#fbc02d' }]}
-          >
-            <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#f57f17' }}>{t('summaryBtn')}</Text>
-          </TouchableOpacity>
-        </ScrollView>
-      </View>
-
-      {/* 잠금 배너 표시 */}
-      {isLocked && (
-        <View style={styles.lockedBannerBox}>
-          <Text style={styles.lockedBannerText}>{t('bracketLockedBanner')}</Text>
+          </ScrollView>
         </View>
-      )}
 
-      {/* ========================================== */}
-      {/* A. 관리자용 리그전 조 편성 화면              */}
-      {/* ========================================== */}
-      {effectiveView === 'setup' && isAdmin ? (
-        <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 90 }} keyboardShouldPersistTaps="handled">
-          {/* 1. 순위 산정 기준 설정 */}
-          <View style={styles.cardBox}>
-            <Text style={[styles.sectionTitle, { marginBottom: 10 }]}>{t('rankingCriteria')}</Text>
-            <View style={{ flexDirection: 'row', gap: 8 }}>
-              <TouchableOpacity
-                onPress={() => updateRankingSystem('points')}
-                style={[styles.modeToggleBtn, rankingSystem === 'points' && styles.modeToggleBtnActive]}
-              >
-                <Text
-                  style={[styles.modeToggleText, rankingSystem === 'points' && styles.modeToggleTextActive]}
-                >
-                  {t('byPoints')}
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                onPress={() => updateRankingSystem('wins')}
-                style={[styles.modeToggleBtn, rankingSystem === 'wins' && styles.modeToggleBtnActive]}
-              >
-                <Text
-                  style={[styles.modeToggleText, rankingSystem === 'wins' && styles.modeToggleTextActive]}
-                >
-                  {t('byWins')}
-                </Text>
-              </TouchableOpacity>
-            </View>
+        {matches.length === 0 ? (
+          <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 30 }}>
+            <Text style={{ fontSize: 16, color: '#666', textAlign: 'center', lineHeight: 24 }}>
+              {t('waitingLeagueStart', { groupName: activeSession?.name || '' })}
+            </Text>
           </View>
-
-          {/* 2. 현재 조 선수 편성 카드 */}
-          <View style={styles.cardBox}>
-            <View
-              style={{
-                flexDirection: 'row',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                gap: 6,
-                marginBottom: 10
-              }}
-            >
-              <Text style={styles.sectionTitle}>
-                {t('groupSetupTitle', {
-                  groupName: activeGroup.name,
-                  count: (activeGroup.players || []).length
-                })}
-              </Text>
-              <View style={{ flexDirection: 'row', gap: 6 }}>
-                <TouchableOpacity
-                  onPress={() => setShowLoadListModal(true)}
-                  style={styles.toolChipBtn}
-                >
-                  <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#333' }}>{t('loadSavedBtn')}</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  onPress={() => {
-                    setSaveListName('');
-                    setShowSaveListModal(true);
-                  }}
-                  style={styles.toolChipBtn}
-                >
-                  <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#1A73E8' }}>{t('saveGroupBtn')}</Text>
-                </TouchableOpacity>
-                {sessions.length > 1 && (
-                  <TouchableOpacity
-                    onPress={() => handleDeleteGroup(activeGroup)}
-                    style={[styles.toolChipBtn, { backgroundColor: '#fff5f5', borderColor: '#f5c2c7' }]}
-                  >
-                    <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#D93025' }}>{t('delGroup')}</Text>
-                  </TouchableOpacity>
-                )}
-              </View>
-            </View>
-
-            {/* 공용 선수 DB에서 선택 */}
-            <Text style={{ fontSize: 13, fontWeight: 'bold', color: '#444', marginBottom: 4 }}>
-              {t('selectFromDb')}
-            </Text>
-            <Text style={{ fontSize: 11, color: '#777', marginBottom: 8 }}>{t('swipeInstruction')}</Text>
-
-            <TextInput
-              style={[
-                styles.input,
-                {
-                  flex: 0,
-                  backgroundColor: '#f9f9f9',
-                  borderRadius: 8,
-                  paddingHorizontal: 10,
-                  height: 38,
-                  marginBottom: 10
-                }
-              ]}
-              placeholder={t('searchPlayerPlaceholder')}
-              placeholderTextColor="#999"
-              value={dbSearchQuery}
-              onChangeText={setDbSearchQuery}
-            />
-
-            {availablePlayersForGroup.length === 0 ? (
-              <Text style={{ fontSize: 12, color: '#888', paddingVertical: 10 }}>{t('noMorePlayers')}</Text>
-            ) : (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={true}
-                contentContainerStyle={{ gap: 8, paddingVertical: 6 }}
+        ) : (
+          <ScrollView
+            style={{ flex: 1 }}
+            contentContainerStyle={{ paddingBottom: 200, flexGrow: 1 }}
+            keyboardShouldPersistTaps="always"
+          >
+            {/* 대진표 완료 후에도 운영자가 승점제/승패제를 선택할 수 있는 실시간 바 */}
+            {isAdmin && (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  backgroundColor: '#f4f7fb',
+                  paddingVertical: 8,
+                  paddingHorizontal: 15,
+                  borderBottomWidth: 1,
+                  borderColor: '#dce6f7'
+                }}
               >
-                {availablePlayersForGroup.map((p) => (
+                <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#1A73E8' }}>
+                  ⚖️ {t('rankingMethodTitle')}
+                </Text>
+                <View style={{ flexDirection: 'row', gap: 6 }}>
                   <TouchableOpacity
-                    key={p.name}
-                    onPress={() => handleTogglePlayerInGroup(p.name)}
-                    style={styles.playerChipAvail}
+                    onPress={() => setRankingSystem('points')}
+                    style={{
+                      paddingVertical: 5,
+                      paddingHorizontal: 10,
+                      borderRadius: 14,
+                      backgroundColor: rankingSystem === 'points' ? '#1A73E8' : '#fff',
+                      borderWidth: 1,
+                      borderColor: '#1A73E8'
+                    }}
                   >
-                    <Text style={{ fontSize: 13, fontWeight: 'bold', color: '#1A73E8' }}>+ {p.name}</Text>
-                    {p.club !== DEFAULT_CLUB_KEY && (
-                      <Text style={{ fontSize: 10, color: '#666', marginTop: 2 }}>{p.club}</Text>
-                    )}
-                  </TouchableOpacity>
-                ))}
-              </ScrollView>
-            )}
-
-            {/* 확정된 현재 조 선수 명단 */}
-            <Text style={{ fontSize: 13, fontWeight: 'bold', color: '#188038', marginTop: 14, marginBottom: 8 }}>
-              {t('confirmedPlayers', {
-                groupName: activeGroup.name,
-                count: (activeGroup.players || []).length
-              })}
-            </Text>
-
-            {(activeGroup.players || []).length === 0 ? (
-              <View style={{ padding: 18, backgroundColor: '#f8f9fa', borderRadius: 8, alignItems: 'center' }}>
-                <Text style={{ fontSize: 12, color: '#888' }}>{t('noSelectedPlayers')}</Text>
-              </View>
-            ) : (
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-                {(activeGroup.players || []).map((pName, idx) => (
-                  <TouchableOpacity
-                    key={pName}
-                    onPress={() => handleTogglePlayerInGroup(pName)}
-                    style={styles.playerChipSelected}
-                  >
-                    <Text style={{ fontSize: 13, fontWeight: 'bold', color: '#188038' }}>
-                      {idx + 1}. {pName} ✕
+                    <Text style={{ fontSize: 11, fontWeight: 'bold', color: rankingSystem === 'points' ? '#fff' : '#1A73E8' }}>
+                      {t('rankPoints')}
                     </Text>
                   </TouchableOpacity>
-                ))}
+                  <TouchableOpacity
+                    onPress={() => setRankingSystem('wins')}
+                    style={{
+                      paddingVertical: 5,
+                      paddingHorizontal: 10,
+                      borderRadius: 14,
+                      backgroundColor: rankingSystem === 'wins' ? '#1A73E8' : '#fff',
+                      borderWidth: 1,
+                      borderColor: '#1A73E8'
+                    }}
+                  >
+                    <Text style={{ fontSize: 11, fontWeight: 'bold', color: rankingSystem === 'wins' ? '#fff' : '#1A73E8' }}>
+                      {t('rankWins')}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
               </View>
             )}
 
-            {/* 하단 대진표 생성 및 초기화 버튼 */}
-            <View style={{ flexDirection: 'row', gap: 10, marginTop: 18 }}>
-              <TouchableOpacity
-                style={[styles.genBtn, { flex: 2, backgroundColor: '#1A73E8' }]}
-                onPress={handleGenerateMatches}
+            <View style={{ paddingTop: 15 }}>
+              {renderGridBoard}
+              <View
+                ref={standingsCaptureRef}
+                collapsable={false}
+                style={[styles.rankSection, { backgroundColor: '#fcfcfc' }]}
               >
-                <Text style={styles.genBtnText}>{t('genMatchesBtn')}</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={{
-                  flex: 1,
-                  backgroundColor: '#fff5f5',
-                  borderWidth: 1,
-                  borderColor: '#f5c2c7',
-                  borderRadius: 10,
-                  justifyContent: 'center',
-                  alignItems: 'center'
-                }}
-                onPress={handleResetGroup}
-              >
-                <Text style={{ color: '#EA4335', fontWeight: 'bold', fontSize: 14 }}>{t('resetBoardBtn')}</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </ScrollView>
-      ) : (
-        /* ========================================== */
-        /* B. 리그전 현황판 · 점수 입력 · 순위표 화면     */
-        /* ========================================== */
-        <View style={{ flex: 1 }}>
-          {/* 상단 도구 모음 */}
-          <View
-            style={{
-              flexDirection: 'row',
-              flexWrap: 'wrap',
-              gap: 6,
-              padding: 10,
-              backgroundColor: '#f8f9fa',
-              borderBottomWidth: 1,
-              borderColor: '#e0e0e0',
-              alignItems: 'center'
-            }}
-          >
-            <TouchableOpacity
-              onPress={() => setIsColorMode((v) => !v)}
-              style={[styles.toolChipBtn, isColorMode && { backgroundColor: '#e8f0fe', borderColor: '#1A73E8' }]}
-            >
-              <Text style={{ fontSize: 12, fontWeight: 'bold', color: isColorMode ? '#1A73E8' : '#444' }}>
-                {isColorMode ? t('colorOn') : t('colorOff')}
-              </Text>
-            </TouchableOpacity>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <Text style={styles.sectionTitle}>{t('detailedStandings')}</Text>
+                  {isAdmin && hasTies && (
+                    <TouchableOpacity style={styles.summaryBtn} onPress={() => setIsTieBreakerModal(true)}>
+                      <Text style={styles.summaryBtnText}>{t('tieBreakerBtn')}</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
 
-            {/* 정렬 기준 순환 토글 */}
-            {hasMatches && (
-              <TouchableOpacity
-                onPress={() =>
-                  setSortMode((prev) => (prev === 'order' ? 'name' : prev === 'name' ? 'class' : 'order'))
-                }
-                style={styles.toolChipBtn}
-              >
-                <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#333' }}>
-                  🔃 {sortMode === 'order' ? t('sortOrder') : sortMode === 'name' ? t('sortName') : t('sortClass')}
-                </Text>
-              </TouchableOpacity>
-            )}
-
-            {hasMatches && (
-              <TouchableOpacity
-                onPress={() => setShowExportModal(true)}
-                style={[styles.toolChipBtn, { backgroundColor: '#e8f0fe', borderColor: '#1A73E8' }]}
-              >
-                <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#1A73E8' }}>{t('saveResultImage')}</Text>
-              </TouchableOpacity>
-            )}
-
-            {canScore && hasMatches && (
-              <TouchableOpacity
-                onPress={() => Alert.alert(t('saveSuccess'), t('saveProgressMsg'))}
-                style={styles.toolChipBtn}
-              >
-                <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#188038' }}>{t('saveProgress')}</Text>
-              </TouchableOpacity>
-            )}
-
-            {isAdmin && hasMatches && (
-              <>
-                <TouchableOpacity
-                  onPress={handleToggleLock}
-                  style={[
-                    styles.toolChipBtn,
-                    {
-                      backgroundColor: isLocked ? '#fff5f5' : '#eaf3de',
-                      borderColor: isLocked ? '#D93025' : '#81C784'
-                    }
-                  ]}
-                >
-                  <Text style={{ fontSize: 12, fontWeight: 'bold', color: isLocked ? '#D93025' : '#2E7D32' }}>
-                    {isLocked
-                      ? locale === 'en'
-                        ? '🔓 Unlock'
-                        : '🔓 잠금 해제'
-                      : locale === 'en'
-                      ? '🔒 Lock Bracket'
-                      : '🔒 대진 잠금'}
+                <View style={[styles.rankRow, { borderBottomWidth: 1, borderColor: '#aaa', paddingBottom: 5 }]}>
+                  <Text style={{ width: 45, fontSize: 12, color: '#666', fontWeight: 'bold' }}>{t('rank')}</Text>
+                  <Text style={{ flex: 1, fontSize: 12, color: '#666', fontWeight: 'bold' }}>{t('name')}</Text>
+                  <Text style={{ width: 65, fontSize: 12, color: '#666', fontWeight: 'bold', textAlign: 'center' }}>
+                    {t('winLoss')}
                   </Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  onPress={handleResetGroup}
-                  style={[styles.toolChipBtn, { backgroundColor: '#fff5f5', borderColor: '#f5c2c7' }]}
-                >
-                  <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#EA4335' }}>{t('resetBoardBtn')}</Text>
-                </TouchableOpacity>
-              </>
-            )}
-          </View>
-
-          {!hasMatches ? (
-            <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 30 }}>
-              <Text style={{ fontSize: 40, marginBottom: 12 }}>🔄</Text>
-              <Text style={{ fontSize: 15, color: '#555', textAlign: 'center', lineHeight: 23, fontWeight: 'bold' }}>
-                {t('waitingLeagueStart', { groupName: activeGroup.name })}
-              </Text>
-            </View>
-          ) : (
-            <ScrollView contentContainerStyle={{ padding: 14, paddingBottom: 100 }} keyboardShouldPersistTaps="handled">
-              {/* 1. 교차표 현황판 */}
-              <View style={styles.cardBox}>
-                <Text style={[styles.sectionTitle, { marginBottom: 10 }]}>
-                  📊 {t('leagueBoardTitle', { groupName: activeGroup.name })}
-                </Text>
-
-                <ScrollView horizontal showsHorizontalScrollIndicator={true}>
-                  <View
-                    ref={matrixCaptureRef}
-                    collapsable={false}
-                    style={{ backgroundColor: '#fff', padding: 6 }}
-                  >
-                    {/* 테이블 헤더 */}
-                    <View style={{ flexDirection: 'row', borderTopWidth: 1.5, borderLeftWidth: 1.5, borderColor: '#333' }}>
-                      <View style={[styles.matrixHeaderCell, { width: 92 }]}>
-                        <Text style={{ fontWeight: 'bold', fontSize: 12, color: '#222' }}>{t('player')}</Text>
-                      </View>
-                      {displayPlayersOrder.map((colP, cIdx) => (
-                        <View key={`col_${cIdx}`} style={[styles.matrixHeaderCell, { width: 64 }]}>
-                          <Text
-                            style={{
-                              fontWeight: 'bold',
-                              fontSize: 11,
-                              color: getColorForPlayer(colP, isColorMode),
-                              textAlign: 'center'
-                            }}
-                            numberOfLines={1}
-                          >
-                            {colP}
-                          </Text>
-                        </View>
-                      ))}
-                      <View style={[styles.matrixHeaderCell, { width: 62, backgroundColor: '#e8f0fe' }]}>
-                        <Text style={{ fontWeight: 'bold', fontSize: 11, color: '#1A73E8' }}>{t('winLose')}</Text>
-                      </View>
-                      <View style={[styles.matrixHeaderCell, { width: 52, backgroundColor: '#e8f0fe' }]}>
-                        <Text style={{ fontWeight: 'bold', fontSize: 11, color: '#1A73E8' }}>{t('points')}</Text>
-                      </View>
-                      <View style={[styles.matrixHeaderCell, { width: 48, backgroundColor: '#fff8e1' }]}>
-                        <Text style={{ fontWeight: 'bold', fontSize: 11, color: '#e37400' }}>{t('rank')}</Text>
-                      </View>
+                  <Text style={{ width: 55, fontSize: 12, color: '#666', fontWeight: 'bold', textAlign: 'right' }}>
+                    {t('totalPoints')}
+                  </Text>
+                </View>
+                {standings.map((s, i) => {
+                  const isTied =
+                    (i > 0 && standings[i - 1].rank === s.rank) ||
+                    (i < standings.length - 1 && standings[i + 1].rank === s.rank);
+                  return (
+                    <View key={`rank-${s.name}`} style={[styles.rankRow, isTied && { backgroundColor: '#FFF9C4' }]}>
+                      <Text style={{ width: 45 }}>
+                        {s.rank}
+                        {isTied && <Text style={{ color: '#EA4335', fontSize: 10 }}>({s.internalRank})</Text>}
+                      </Text>
+                      <Text style={{ flex: 1, fontWeight: 'bold', color: getColorForPlayer(s.name, isColorMode) }}>
+                        {s.name}
+                      </Text>
+                      <Text style={{ width: 65, textAlign: 'center' }}>
+                        {t('winLossFormat', { win: s.win, lose: s.lose })}
+                      </Text>
+                      <Text style={{ width: 55, textAlign: 'right', color: '#1A73E8', fontWeight: 'bold' }}>
+                        {s.scoreSum}
+                      </Text>
                     </View>
+                  );
+                })}
+              </View>
+            </View>
 
-                    {/* 테이블 본문 행 */}
-                    {displayPlayersOrder.map((rowP, rIdx) => {
-                      const statRow = rankByPlayer[rowP] || { win: 0, lose: 0, scoreSum: 0, rank: '-' };
-                      return (
-                        <View
-                          key={`row_${rIdx}`}
-                          style={{ flexDirection: 'row', borderLeftWidth: 1.5, borderColor: '#333' }}
-                        >
-                          <View style={[styles.matrixCell, { width: 92, backgroundColor: '#f8f9fa' }]}>
-                            <Text
-                              style={{
-                                fontWeight: 'bold',
-                                fontSize: 12,
-                                color: getColorForPlayer(rowP, isColorMode)
-                              }}
-                              numberOfLines={1}
-                            >
-                              {rowP}
-                            </Text>
+            <View style={{ paddingHorizontal: 15, marginTop: 10 }}>
+              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 6 }}>
+                <Text style={styles.sectionTitle}>{canScore ? t('scoreBoard') : t('spectatorScoreBoard')}</Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  <TouchableOpacity
+                    onPress={() => setIsColorMode(!isColorMode)}
+                    style={[styles.sortBtn, isColorMode && { backgroundColor: '#eef2f6', borderColor: '#1A73E8' }]}
+                  >
+                    <Text style={[styles.sortBtnText, isColorMode && { color: '#1A73E8' }]}>{t('colorMode')}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => setScoreSort('default')}
+                    style={[styles.sortBtn, scoreSort === 'default' && { backgroundColor: '#333' }]}
+                  >
+                    <Text style={[styles.sortBtnText, scoreSort === 'default' && { color: '#fff' }]}>{t('sortDefault')}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => setScoreSort('name')}
+                    style={[styles.sortBtn, scoreSort === 'name' && { backgroundColor: '#333' }]}
+                  >
+                    <Text style={[styles.sortBtnText, scoreSort === 'name' && { color: '#fff' }]}>{t('sortName')}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => setScoreSort('class')}
+                    style={[styles.sortBtn, scoreSort === 'class' && { backgroundColor: '#333' }]}
+                  >
+                    <Text style={[styles.sortBtnText, scoreSort === 'class' && { color: '#fff' }]}>{t('sortClass')}</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            </View>
+
+            <View style={{ backgroundColor: '#fcfcfc', paddingVertical: 10 }}>
+              {displayedMatches.map((m, i) => (
+                <LeagueMatchCard
+                  key={m.id}
+                  matchInfo={m}
+                  idx={m.orgIdx ?? i}
+                  updateScore={handleScoreChange}
+                  isColorMode={isColorMode}
+                  canScore={canScore}
+                />
+              ))}
+            </View>
+
+            <View style={{ flexDirection: 'row', paddingHorizontal: 15, marginTop: 20, marginBottom: 15 }}>
+              <TouchableOpacity style={[styles.actionBtn3, { backgroundColor: '#FBBC04' }]} onPress={shareStandings}>
+                <Text style={styles.actionBtn3Text}>📤 결과 공유</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.actionBtn3, { backgroundColor: '#34A853', marginHorizontal: 8 }]}
+                onPress={() => setIsLeagueSaveModal(true)}
+              >
+                <Text style={styles.actionBtn3Text}>⬇️ 이미지 저장</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.actionBtn3, { backgroundColor: '#5F6368' }]}
+                onPress={() => (Platform.OS === 'web' ? window.print() : showNotice('알림', 'PC 환경에서 인쇄할 수 있습니다.'))}
+              >
+                <Text style={styles.actionBtn3Text}>🖨️ 결과 인쇄</Text>
+              </TouchableOpacity>
+            </View>
+          </ScrollView>
+        )}
+
+        {/* 동률 순위 결정 모달 */}
+        {isAdmin && isTieBreakerModal && (
+          <Modal visible={true} transparent animationType="none" onRequestClose={() => setIsTieBreakerModal(false)}>
+            <View style={styles.modalBg}>
+              <View style={[styles.modalBox, { height: '70%', padding: 22 }]}>
+                <Text style={styles.sectionTitle}>{t('tieBreakerTitle')}</Text>
+                <Text style={{ fontSize: 12, color: '#666', marginBottom: 14 }}>{t('tieBreakerDesc')}</Text>
+                <ScrollView style={{ flex: 1 }}>
+                  {[
+                    ...new Set(
+                      standings
+                        .filter(
+                          (s, i, arr) =>
+                            (i > 0 && s.rank === arr[i - 1].rank) ||
+                            (i < arr.length - 1 && s.rank === arr[i + 1].rank)
+                        )
+                        .map((s) => s.rank)
+                    )
+                  ].map((r) => (
+                    <View key={`tie-r-${r}`} style={{ marginBottom: 16, backgroundColor: '#f9f9f9', padding: 10, borderRadius: 8 }}>
+                      <Text style={{ fontWeight: 'bold', color: '#1A73E8', marginBottom: 8 }}>공동 {r}위 그룹</Text>
+                      {standings
+                        .filter((s) => s.rank === r)
+                        .map((p) => (
+                          <View key={`tie-p-${p.name}`} style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 8 }}>
+                            <Text style={{ flex: 1, fontWeight: '600', color: '#333' }}>{p.name}</Text>
+                            <Text style={{ fontSize: 12, marginRight: 8 }}>우선순위:</Text>
+                            <TextInput
+                              style={{ borderWidth: 1, borderColor: '#ccc', borderRadius: 5, width: 42, textAlign: 'center', padding: 5, backgroundColor: '#fff' }}
+                              keyboardType="numeric"
+                              value={String(tieBreakers[p.name] || '')}
+                              placeholder="0"
+                              onChangeText={(v) => updateTieBreaker(p.name, v)}
+                            />
                           </View>
+                        ))}
+                    </View>
+                  ))}
+                </ScrollView>
+                <TouchableOpacity
+                  style={[styles.actionBtn, { backgroundColor: '#1A73E8', padding: 12, borderRadius: 8, marginTop: 12 }]}
+                  onPress={() => setIsTieBreakerModal(false)}
+                >
+                  <Text style={{ color: '#fff', fontWeight: 'bold' }}>확인 및 적용</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </Modal>
+        )}
 
-                          {displayPlayersOrder.map((colP, cIdx) => {
-                            if (rowP === colP) {
-                              return (
-                                <View key={`cell_${rIdx}_${cIdx}`} style={[styles.matrixDiagCell, { width: 64 }]}>
-                                  <Text style={{ color: '#999', fontSize: 11 }}>—</Text>
-                                </View>
-                              );
-                            }
-                            const m = matchMap[getMatchKey(rowP, colP)];
-                            let displayScore = '';
-                            let cellColor = '#333';
-                            let cellWeight = 'normal';
+        {/* 이미지 저장 모달 */}
+        {isLeagueSaveModal && (
+          <Modal visible={true} transparent animationType="none" onRequestClose={() => setIsLeagueSaveModal(false)}>
+            <View style={styles.modalBg}>
+              <View style={styles.modalBox}>
+                <Text style={styles.sectionTitle}>{t('selectSaveOption')}</Text>
+                <TouchableOpacity
+                  style={styles.exportListItem}
+                  onPress={() => {
+                    captureAndSaveImage(gridCaptureRef);
+                    setIsLeagueSaveModal(false);
+                  }}
+                >
+                  <Text style={styles.exportListText}>📊 {t('saveGrid')}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.exportListItem}
+                  onPress={() => {
+                    captureAndSaveImage(standingsCaptureRef);
+                    setIsLeagueSaveModal(false);
+                  }}
+                >
+                  <Text style={styles.exportListText}>🏆 {t('saveStandings')}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.exportListItem}
+                  onPress={() => {
+                    captureAndSaveImage(printableScorecardsRef);
+                    setIsLeagueSaveModal(false);
+                  }}
+                >
+                  <Text style={styles.exportListText}>🖨️ {t('savePrintableScorecards')}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.exportListItem} onPress={captureAndSaveIndividualImages}>
+                  <Text style={styles.exportListText}>🖨️ {t('saveIndividualScorecards')}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.actionBtn, { backgroundColor: '#ccc', padding: 12, borderRadius: 8, marginTop: 14 }]}
+                  onPress={() => setIsLeagueSaveModal(false)}
+                >
+                  <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('cancel')}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </Modal>
+        )}
 
-                            if (m && (m.completed || m.s1 !== '' || m.s2 !== '')) {
-                              const myScore = m.p1 === rowP ? m.s1 : m.s2;
-                              const oppScore = m.p1 === rowP ? m.s2 : m.s1;
-                              displayScore = `${myScore || 0}:${oppScore || 0}`;
-                              const myNum = parseInt(myScore || '0', 10);
-                              const oppNum = parseInt(oppScore || '0', 10);
-                              if (myNum > oppNum) {
-                                cellColor = '#1A73E8';
-                                cellWeight = 'bold';
-                              } else if (myNum < oppNum) {
-                                cellColor = '#EA4335';
-                              }
-                            }
-
-                            return (
-                              <View key={`cell_${rIdx}_${cIdx}`} style={[styles.matrixCell, { width: 64 }]}>
-                                <Text style={{ fontSize: 12, color: cellColor, fontWeight: cellWeight }}>
-                                  {displayScore}
+        {/* 전체 조 상위권 요약 모달 */}
+        {isSummaryModal && (
+          <Modal visible={true} transparent animationType="none" onRequestClose={() => setIsSummaryModal(false)}>
+            <View style={styles.modalBg}>
+              <View style={[styles.modalBox, { height: '80%', padding: 0 }]}>
+                <View style={{ backgroundColor: '#1A73E8', padding: 18, borderTopLeftRadius: 15, borderTopRightRadius: 15 }}>
+                  <Text style={{ color: '#fff', fontSize: 17, fontWeight: 'bold', textAlign: 'center' }}>
+                    {t('summaryTitle')}
+                  </Text>
+                </View>
+                <ScrollView style={{ flex: 1 }}>
+                  <View ref={summaryCaptureRef} collapsable={false} style={{ padding: 18, backgroundColor: '#fff' }}>
+                    {sessions.map((s) => {
+                      const sMap = {};
+                      (s.matches || []).forEach((m) => {
+                        sMap[getMatchKey(m.p1, m.p2)] = m;
+                      });
+                      const st = calculateStandingsData(
+                        s.players || [],
+                        s.matches || [],
+                        rankingSystem,
+                        sMap,
+                        s.tieBreakers || {}
+                      );
+                      return (
+                        <View key={`sum-${s.id}`} style={{ marginBottom: 18, backgroundColor: '#f9f9f9', borderRadius: 10, padding: 14, borderWidth: 1, borderColor: '#eee' }}>
+                          <Text style={{ fontSize: 15, fontWeight: 'bold', color: '#1A73E8', marginBottom: 8 }}>📌 {s.name}</Text>
+                          {(s.matches || []).length === 0 ? (
+                            <Text style={{ color: '#999', fontSize: 13 }}>{t('noDataGroup')}</Text>
+                          ) : (
+                            st.slice(0, 3).map((playerStat, i) => (
+                              <View key={`sum-p-${playerStat.name}`} style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 4 }}>
+                                <Text style={{ width: 35, fontWeight: 'bold', color: i === 0 ? '#FBC02D' : i === 1 ? '#9E9E9E' : '#795548' }}>
+                                  {playerStat.rank}위
+                                </Text>
+                                <Text style={{ flex: 1, fontWeight: '600', color: '#333' }}>{playerStat.name}</Text>
+                                <Text style={{ fontSize: 12, color: '#666' }}>
+                                  {playerStat.win}승 {playerStat.lose}패 ({playerStat.scoreSum}점)
                                 </Text>
                               </View>
-                            );
-                          })}
-
-                          <View style={[styles.matrixCell, { width: 62 }]}>
-                            <Text style={{ fontSize: 11, fontWeight: 'bold', color: '#222' }}>
-                              {statRow.win}-{statRow.lose}
-                            </Text>
-                          </View>
-                          <View style={[styles.matrixCell, { width: 52 }]}>
-                            <Text style={{ fontSize: 11, fontWeight: 'bold', color: '#1A73E8' }}>
-                              {statRow.scoreSum}
-                            </Text>
-                          </View>
-                          <View style={[styles.matrixCell, { width: 48, backgroundColor: '#fffdf5' }]}>
-                            <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#e37400' }}>
-                              {statRow.rank}
-                            </Text>
-                          </View>
+                            ))
+                          )}
                         </View>
                       );
                     })}
                   </View>
                 </ScrollView>
-              </View>
-
-              {/* 2. 상세 순위표 (실시간) */}
-              <View style={styles.cardBox}>
-                <View
-                  style={{
-                    flexDirection: 'row',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    flexWrap: 'wrap',
-                    gap: 8,
-                    marginBottom: 10
-                  }}
-                >
-                  <Text style={styles.sectionTitle}>
-                    {t('standingsTitle', { groupName: activeGroup.name })}
-                  </Text>
-                  {isAdmin && tiedPlayers.length > 0 && !isLocked && (
-                    <TouchableOpacity
-                      onPress={() => setShowTieBreakerModal(true)}
-                      style={{
-                        backgroundColor: '#fff3e0',
-                        paddingVertical: 6,
-                        paddingHorizontal: 10,
-                        borderRadius: 8,
-                        borderWidth: 1,
-                        borderColor: '#ffb74d'
-                      }}
-                    >
-                      <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#e65100' }}>
-                        {t('tieBreakerBtn')}
-                      </Text>
-                    </TouchableOpacity>
-                  )}
-                </View>
-
-                {tiedPlayers.length > 0 && (
-                  <Text style={{ fontSize: 12, color: '#e65100', fontWeight: 'bold', marginBottom: 8 }}>
-                    {t('tieNotice')}
-                  </Text>
-                )}
-
-                <View ref={standingsCaptureRef} collapsable={false} style={{ backgroundColor: '#fff', padding: 4 }}>
-                  <View style={styles.standingHeaderRow}>
-                    <Text style={{ width: 44, fontWeight: 'bold', fontSize: 12, textAlign: 'center' }}>{t('rank')}</Text>
-                    <Text style={{ flex: 1, fontWeight: 'bold', fontSize: 12 }}>{t('name')}</Text>
-                    <Text style={{ width: 74, fontWeight: 'bold', fontSize: 12, textAlign: 'center' }}>{t('winLoss')}</Text>
-                    <Text style={{ width: 54, fontWeight: 'bold', fontSize: 12, textAlign: 'center' }}>{t('totalPoints')}</Text>
-                    <Text style={{ width: 54, fontWeight: 'bold', fontSize: 12, textAlign: 'center' }}>{t('diff')}</Text>
-                  </View>
-
-                  {standings.map((row) => (
-                    <View key={row.name} style={styles.standingRow}>
-                      <Text
-                        style={{
-                          width: 44,
-                          fontWeight: 'bold',
-                          fontSize: 13,
-                          textAlign: 'center',
-                          color: row.rank === 1 ? '#D93025' : row.rank === 2 ? '#1A73E8' : '#333'
-                        }}
-                      >
-                        {row.rank}
-                      </Text>
-                      <Text
-                        style={{
-                          flex: 1,
-                          fontWeight: 'bold',
-                          fontSize: 13,
-                          color: getColorForPlayer(row.name, isColorMode)
-                        }}
-                        numberOfLines={1}
-                      >
-                        {row.name}
-                      </Text>
-                      <Text style={{ width: 74, fontSize: 12, textAlign: 'center', color: '#333' }}>
-                        {t('winLossFormat', { win: row.win, lose: row.lose })}
-                      </Text>
-                      <Text style={{ width: 54, fontSize: 12, fontWeight: 'bold', textAlign: 'center', color: '#1A73E8' }}>
-                        {row.scoreSum}
-                      </Text>
-                      <Text style={{ width: 54, fontSize: 12, textAlign: 'center', color: '#555' }}>
-                        {row.diff > 0 ? `+${row.diff}` : row.diff}
-                      </Text>
-                    </View>
-                  ))}
+                <View style={{ flexDirection: 'row', borderTopWidth: 1, borderColor: '#eee' }}>
+                  <TouchableOpacity style={{ flex: 1, padding: 14, backgroundColor: '#f0f0f0', alignItems: 'center' }} onPress={() => setIsSummaryModal(false)}>
+                    <Text style={{ fontWeight: 'bold', color: '#555' }}>{t('close')}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={{ flex: 1, padding: 14, backgroundColor: '#1A73E8', alignItems: 'center' }} onPress={() => captureAndSaveImage(summaryCaptureRef)}>
+                    <Text style={{ fontWeight: 'bold', color: '#fff' }}>{t('saveImage')}</Text>
+                  </TouchableOpacity>
                 </View>
               </View>
-
-              {/* 3. 경기별 점수 입력 및 진행 현황 */}
-              <View style={styles.cardBox}>
-                <Text style={[styles.sectionTitle, { marginBottom: 12 }]}>
-                  {canScore ? t('scoreBoard') : t('spectatorScoreBoard')}
-                </Text>
-
-                {(activeGroup.matches || []).map((m, idx) => {
-                  const s1Num = parseInt(m.s1 || '0', 10);
-                  const s2Num = parseInt(m.s2 || '0', 10);
-                  const hasResult = m.completed || m.s1 !== '' || m.s2 !== '';
-                  const p1Won = hasResult && s1Num > s2Num;
-                  const p2Won = hasResult && s2Num > s1Num;
-
-                  return (
-                    <View
-                      key={m.id || `match_${idx}`}
-                      style={{
-                        backgroundColor: hasResult ? '#f8fbff' : '#fff',
-                        borderWidth: 1,
-                        borderColor: hasResult ? '#c2dbff' : '#e0e0e0',
-                        borderRadius: 10,
-                        padding: 12,
-                        marginBottom: 10
-                      }}
-                    >
-                      <Text style={{ fontSize: 11, color: '#666', fontWeight: 'bold', marginBottom: 8 }}>
-                        {t('matchNumber', { num: m.matchNum || idx + 1, ref: m.ref || '-' })}
-                      </Text>
-
-                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                        {/* 선수 1 */}
-                        <View style={{ flex: 1, alignItems: 'flex-start', paddingRight: 6 }}>
-                          <Text
-                            style={{
-                              fontSize: 14,
-                              fontWeight: p1Won ? 'bold' : '600',
-                              color: getColorForPlayer(m.p1, isColorMode)
-                            }}
-                            numberOfLines={1}
-                          >
-                            {p1Won ? '👑 ' : ''}{m.p1}
-                          </Text>
-                        </View>
-
-                        {/* 점수 입력 또는 조회 */}
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                          {canScore && !isLocked ? (
-                            <>
-                              <TextInput
-                                style={styles.scoreInputBox}
-                                keyboardType="numeric"
-                                maxLength={2}
-                                placeholder="0"
-                                placeholderTextColor="#bbb"
-                                value={String(m.s1 ?? '')}
-                                onChangeText={(val) => handleScoreChange(m, 's1', val)}
-                              />
-                              <Text style={{ fontWeight: 'bold', fontSize: 16, color: '#444' }}>:</Text>
-                              <TextInput
-                                style={styles.scoreInputBox}
-                                keyboardType="numeric"
-                                maxLength={2}
-                                placeholder="0"
-                                placeholderTextColor="#bbb"
-                                value={String(m.s2 ?? '')}
-                                onChangeText={(val) => handleScoreChange(m, 's2', val)}
-                              />
-                            </>
-                          ) : (
-                            <View
-                              style={{
-                                backgroundColor: '#f1f3f4',
-                                paddingVertical: 6,
-                                paddingHorizontal: 14,
-                                borderRadius: 8
-                              }}
-                            >
-                              <Text style={{ fontSize: 16, fontWeight: 'bold', color: '#222' }}>
-                                {hasResult ? `${m.s1 || 0} : ${m.s2 || 0}` : '- : -'}
-                              </Text>
-                            </View>
-                          )}
-                        </View>
-
-                        {/* 선수 2 */}
-                        <View style={{ flex: 1, alignItems: 'flex-end', paddingLeft: 6 }}>
-                          <Text
-                            style={{
-                              fontSize: 14,
-                              fontWeight: p2Won ? 'bold' : '600',
-                              color: getColorForPlayer(m.p2, isColorMode)
-                            }}
-                            numberOfLines={1}
-                          >
-                            {m.p2}{p2Won ? ' 👑' : ''}
-                          </Text>
-                        </View>
-                      </View>
-                    </View>
-                  );
-                })}
-              </View>
-
-              {/* 화면 외곽 오프스크린 렌더링: 심판 기록지(모아찍기 & 개별 저장용) */}
-              <View
-                style={{ position: 'absolute', left: -9999, top: 0, width: 760, backgroundColor: '#fff' }}
-                pointerEvents="none"
-              >
-                <View
-                  ref={allScorecardsCaptureRef}
-                  collapsable={false}
-                  style={{ backgroundColor: '#fff', padding: 16, flexDirection: 'row', flexWrap: 'wrap', gap: 12 }}
-                >
-                  {(activeGroup.matches || []).map((m, idx) => (
-                    <View
-                      key={`print_${m.id || idx}`}
-                      ref={(el) => {
-                        if (el) individualCardRefs.current[m.id] = el;
-                      }}
-                      collapsable={false}
-                      style={styles.scorecardPrintBox}
-                    >
-                      <Text style={{ fontSize: 13, fontWeight: 'bold', textAlign: 'center', marginBottom: 3 }}>
-                        {t('scorecardTitle', { groupName: activeGroup.name, num: m.matchNum || idx + 1 })}
-                      </Text>
-                      <Text style={{ fontSize: 11, textAlign: 'center', color: '#555', marginBottom: 8 }}>
-                        {t('referee', { ref: m.ref || '-' })}
-                      </Text>
-
-                      <View style={{ borderWidth: 1, borderColor: '#333' }}>
-                        <View style={{ flexDirection: 'row', backgroundColor: '#f1f3f4', borderBottomWidth: 1, borderColor: '#333' }}>
-                          <Text style={[styles.scorecardCell, { flex: 2, fontWeight: 'bold' }]}>{t('name')}</Text>
-                          {[1, 2, 3, 4, 5].map((sNum) => (
-                            <Text key={sNum} style={[styles.scorecardCell, { flex: 1, fontWeight: 'bold' }]}>
-                              {sNum}
-                            </Text>
-                          ))}
-                          <Text style={[styles.scorecardCell, { flex: 1.2, fontWeight: 'bold' }]}>{t('sign')}</Text>
-                        </View>
-
-                        {[m.p1, m.p2].map((pName, pIdx) => (
-                          <View
-                            key={pIdx}
-                            style={{
-                              flexDirection: 'row',
-                              borderBottomWidth: pIdx === 0 ? 1 : 0,
-                              borderColor: '#333',
-                              minHeight: 30,
-                              alignItems: 'center'
-                            }}
-                          >
-                            <Text style={[styles.scorecardCell, { flex: 2, fontWeight: 'bold' }]} numberOfLines={1}>
-                              {pName}
-                            </Text>
-                            {[1, 2, 3, 4, 5].map((sNum) => (
-                              <Text key={sNum} style={[styles.scorecardCell, { flex: 1 }]}>
-                                {' '}
-                              </Text>
-                            ))}
-                            <Text style={[styles.scorecardCell, { flex: 1.2 }]}> </Text>
-                          </View>
-                        ))}
-                      </View>
-                    </View>
-                  ))}
-                </View>
-              </View>
-            </ScrollView>
-          )}
-        </View>
-      )}
-
-      {/* 모달 1: 새 조 추가 */}
-      <Modal visible={showAddGroupModal} transparent animationType="fade">
-        <View style={styles.modalBg}>
-          <View style={[styles.modalBox, { padding: 22 }]}>
-            <Text style={[styles.sectionTitle, { fontSize: 17, marginBottom: 12 }]}>{t('groupNameInputTitle')}</Text>
-            <TextInput
-              style={[
-                styles.input,
-                { flex: 0, width: '100%', backgroundColor: '#f9f9f9', borderRadius: 8, paddingHorizontal: 12, marginBottom: 16 }
-              ]}
-              placeholder={t('groupNamePlaceholder')}
-              placeholderTextColor="#999"
-              value={newGroupName}
-              onChangeText={setNewGroupName}
-              maxLength={25}
-            />
-            <View style={{ flexDirection: 'row', gap: 10 }}>
-              <TouchableOpacity
-                style={{ flex: 1, backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                onPress={() => setShowAddGroupModal(false)}
-              >
-                <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('cancel')}</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={{ flex: 1, backgroundColor: '#1A73E8', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                onPress={handleAddGroup}
-              >
-                <Text style={{ fontWeight: 'bold', color: '#fff' }}>{t('addBtn')}</Text>
-              </TouchableOpacity>
             </View>
-          </View>
-        </View>
-      </Modal>
+          </Modal>
+        )}
 
-      {/* 모달 2: 현재 조 명단 저장 */}
-      <Modal visible={showSaveListModal} transparent animationType="fade">
-        <View style={styles.modalBg}>
-          <View style={[styles.modalBox, { padding: 22 }]}>
-            <Text style={[styles.sectionTitle, { fontSize: 17, marginBottom: 12 }]}>{t('saveBracketTitle')}</Text>
-            <TextInput
-              style={[
-                styles.input,
-                { flex: 0, width: '100%', backgroundColor: '#f9f9f9', borderRadius: 8, paddingHorizontal: 12, marginBottom: 16 }
-              ]}
-              placeholder={t('bracketNamePlaceholder')}
-              placeholderTextColor="#999"
-              value={saveListName}
-              onChangeText={setSaveListName}
-              maxLength={30}
-            />
-            <View style={{ flexDirection: 'row', gap: 10 }}>
-              <TouchableOpacity
-                style={{ flex: 1, backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                onPress={() => setShowSaveListModal(false)}
-              >
-                <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('cancel')}</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={{ flex: 1, backgroundColor: '#1A73E8', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                onPress={handleSaveRosterTemplate}
-              >
-                <Text style={{ fontWeight: 'bold', color: '#fff' }}>{t('save')}</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* 모달 3: 저장된 조 명단 불러오기 */}
-      <Modal visible={showLoadListModal} transparent animationType="slide">
-        <View style={styles.modalBg}>
-          <View style={[styles.modalBox, { padding: 22, maxHeight: '80%' }]}>
-            <Text style={[styles.sectionTitle, { fontSize: 17, marginBottom: 12 }]}>{t('loadBracketTitle')}</Text>
-            <ScrollView style={{ maxHeight: 320 }}>
-              {(savedTemplates || []).length === 0 ? (
-                <Text style={{ textAlign: 'center', color: '#888', paddingVertical: 20 }}>
-                  {t('noSavedBrackets')}
-                </Text>
-              ) : (
-                (savedTemplates || []).map((tpl, idx) => (
-                  <View
-                    key={tpl.id || idx}
-                    style={{
-                      flexDirection: 'row',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      paddingVertical: 10,
-                      borderBottomWidth: 1,
-                      borderColor: '#eee'
-                    }}
-                  >
-                    <View style={{ flex: 1, paddingRight: 8 }}>
-                      <Text style={{ fontWeight: 'bold', fontSize: 14, color: '#222' }}>
-                        {tpl.name || t('template', { index: idx + 1 })}
-                      </Text>
-                      <Text style={{ fontSize: 11, color: '#666', marginTop: 2 }}>
-                        {(tpl.players || []).join(', ')}
-                      </Text>
-                    </View>
-                    <View style={{ flexDirection: 'row', gap: 6 }}>
-                      <TouchableOpacity
-                        onPress={() => handleLoadRosterTemplate(tpl)}
-                        style={{ backgroundColor: '#1A73E8', paddingVertical: 6, paddingHorizontal: 10, borderRadius: 6 }}
-                      >
-                        <Text style={{ color: '#fff', fontSize: 12, fontWeight: 'bold' }}>{t('load')}</Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        onPress={() => handleDeleteTemplate(tpl.id)}
-                        style={{ backgroundColor: '#fff5f5', paddingVertical: 6, paddingHorizontal: 8, borderRadius: 6 }}
-                      >
-                        <Text style={{ color: '#EA4335', fontSize: 12, fontWeight: 'bold' }}>{t('delete')}</Text>
-                      </TouchableOpacity>
-                    </View>
-                  </View>
-                ))
-              )}
-            </ScrollView>
-            <TouchableOpacity
-              style={{ backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center', marginTop: 14 }}
-              onPress={() => setShowLoadListModal(false)}
-            >
-              <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('close')}</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
-
-      {/* 모달 4: 동률 순위 수동 결정 */}
-      <Modal visible={showTieBreakerModal} transparent animationType="fade">
-        <View style={styles.modalBg}>
-          <View style={[styles.modalBox, { padding: 22, maxHeight: '82%' }]}>
-            <Text style={[styles.sectionTitle, { fontSize: 17, marginBottom: 6 }]}>{t('tieBreakerTitle')}</Text>
-            <Text style={{ fontSize: 12, color: '#666', lineHeight: 18, marginBottom: 14 }}>
-              {t('tieBreakerDesc')}
+        {/* 숨겨진 심판 기록지 출력용 영역 */}
+        <View pointerEvents="none" style={{ position: 'absolute', top: -10000, left: 0, opacity: 0 }}>
+          <View ref={printableScorecardsRef} collapsable={false} style={{ width: 800, backgroundColor: '#fff', padding: 20 }}>
+            <Text style={{ fontSize: 22, fontWeight: 'bold', textAlign: 'center', marginBottom: 24 }}>
+              {t('matchScorecardTitle', { groupName: activeSession?.name || '' })}
             </Text>
-
-            <ScrollView style={{ maxHeight: 320 }}>
-              {tiedPlayers.map((row) => {
-                const currPrio = (activeGroup.tieBreakers || {})[row.name] || 0;
-                return (
-                  <View
-                    key={row.name}
-                    style={{ paddingVertical: 10, borderBottomWidth: 1, borderColor: '#eee' }}
-                  >
-                    <Text style={{ fontWeight: 'bold', fontSize: 14, color: '#222', marginBottom: 6 }}>
-                      {row.name} ({t('winLossFormat', { win: row.win, lose: row.lose })} / {row.scoreSum}점)
-                    </Text>
-                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                      {[
-                        { val: 0, label: t('tiePriorityNone') },
-                        { val: 1, label: t('tiePriority1') },
-                        { val: 2, label: t('tiePriority2') },
-                        { val: 3, label: t('tiePriority3') },
-                        { val: 4, label: t('tiePriority4') }
-                      ].map((opt) => (
-                        <TouchableOpacity
-                          key={opt.val}
-                          onPress={() => handleSetTieBreakerPriority(row.name, opt.val)}
-                          style={{
-                            paddingVertical: 5,
-                            paddingHorizontal: 9,
-                            borderRadius: 6,
-                            backgroundColor: currPrio === opt.val ? '#1A73E8' : '#f1f3f4'
-                          }}
-                        >
-                          <Text
-                            style={{
-                              fontSize: 11,
-                              fontWeight: 'bold',
-                              color: currPrio === opt.val ? '#fff' : '#444'
-                            }}
-                          >
-                            {opt.label}
-                          </Text>
-                        </TouchableOpacity>
-                      ))}
-                    </View>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between' }}>
+              {displayedMatches.map((m, i) => (
+                <View
+                  key={`print-${m.id}`}
+                  ref={(el) => (individualScorecardRefs.current[m.id] = el)}
+                  collapsable={false}
+                  style={{ width: '48%', borderWidth: 2, borderColor: '#000', marginBottom: 18, padding: 14, borderRadius: 10, backgroundColor: '#fff' }}
+                >
+                  <Text style={{ fontSize: 14, fontWeight: 'bold', textAlign: 'center', marginBottom: 12, color: '#1A73E8' }}>
+                    [ {activeSession?.name} ]
+                  </Text>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', borderBottomWidth: 1, borderColor: '#ccc', paddingBottom: 8, marginBottom: 12 }}>
+                    <Text style={{ fontSize: 16, fontWeight: 'bold' }}>제 {i + 1}경기</Text>
+                    <Text style={{ fontSize: 14 }}>{t('matchRefAndTable', { ref: m.referee || m.ref || '______' })}</Text>
                   </View>
-                );
-              })}
-            </ScrollView>
-
-            <TouchableOpacity
-              style={{ backgroundColor: '#1A73E8', padding: 12, borderRadius: 8, alignItems: 'center', marginTop: 14 }}
-              onPress={() => setShowTieBreakerModal(false)}
-            >
-              <Text style={{ fontWeight: 'bold', color: '#fff' }}>{t('close')}</Text>
-            </TouchableOpacity>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-around', alignItems: 'center', marginBottom: 16 }}>
+                    <Text style={{ fontSize: 20, fontWeight: 'bold', flex: 1, textAlign: 'center' }}>{m.p1}</Text>
+                    <Text style={{ fontSize: 15, color: '#666', marginHorizontal: 8 }}>VS</Text>
+                    <Text style={{ fontSize: 20, fontWeight: 'bold', flex: 1, textAlign: 'center' }}>{m.p2}</Text>
+                  </View>
+                  {[1, 2, 3, 4, 5].map((g) => (
+                    <View key={`g-${g}`} style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginBottom: 8 }}>
+                      <Text style={{ width: 60, fontSize: 14, color: '#555' }}>{t('gameNum', { num: g })}</Text>
+                      <View style={{ width: 55, height: 32, borderWidth: 1, borderColor: '#aaa', borderRadius: 5 }} />
+                      <Text style={{ marginHorizontal: 12, fontSize: 16 }}>:</Text>
+                      <View style={{ width: 55, height: 32, borderWidth: 1, borderColor: '#aaa', borderRadius: 5 }} />
+                    </View>
+                  ))}
+                  <View style={{ borderTopWidth: 2, borderColor: '#000', paddingTop: 10, marginTop: 8, alignItems: 'center' }}>
+                    <Text style={{ fontWeight: 'bold', fontSize: 14 }}>{t('finalWinner')}</Text>
+                  </View>
+                </View>
+              ))}
+            </View>
           </View>
         </View>
-      </Modal>
+      </View>
+    );
+  }
 
-      {/* 모달 5: 저장 및 출력 옵션 선택 */}
-      <Modal visible={showExportModal} transparent animationType="fade">
-        <View style={styles.modalBg}>
-          <View style={[styles.modalBox, { padding: 22 }]}>
-            <Text style={[styles.sectionTitle, { fontSize: 17, marginBottom: 14 }]}>{t('selectSaveOption')}</Text>
+  // ==========================================
+  // 2) 운영자 전용: 리그전 조 편성 및 순위 기준 설정 화면
+  // ==========================================
+  return (
+    <View style={styles.screenContainer}>
+      <View style={styles.header}>
+        <TouchableOpacity onPress={() => setScreen('Home')}>
+          <Text style={styles.backBtn}>{t('backToMain')}</Text>
+        </TouchableOpacity>
+        <Text style={styles.headerTitle}>{t('prelimSetup')}</Text>
+        <View style={{ width: 50 }} />
+      </View>
 
+      <View style={styles.sessionTabContainer}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{ alignItems: 'center', paddingHorizontal: 15 }}
+        >
+          {sessions.map((s) => (
             <TouchableOpacity
-              style={styles.exportOptionBtn}
+              key={s.id}
+              style={[styles.sessionTab, activeSession?.id === s.id && styles.sessionTabActive]}
               onPress={() => {
-                setShowExportModal(false);
-                saveSingleRefAsImage(matrixCaptureRef, `${activeGroup.name}_현황판`);
+                setActiveSessionId(s.id);
+                setViewMode('auto');
               }}
             >
-              <Text style={{ fontWeight: 'bold', color: '#1A73E8', fontSize: 14 }}>
-                📊 {t('saveBoardImage')}
+              <Text style={[styles.sessionTabText, activeSession?.id === s.id && styles.sessionTabTextActive]}>
+                {s.name}
               </Text>
             </TouchableOpacity>
+          ))}
+          <TouchableOpacity style={styles.sessionTabAdd} onPress={() => setIsAddSessionModal(true)}>
+            <Text style={styles.sessionTabAddText}>{t('addGroup')}</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.summaryBtn} onPress={() => setIsSummaryModal(true)}>
+            <Text style={styles.summaryBtnText}>{t('summaryBtn')}</Text>
+          </TouchableOpacity>
+        </ScrollView>
+      </View>
 
-            <TouchableOpacity
-              style={styles.exportOptionBtn}
-              onPress={() => {
-                setShowExportModal(false);
-                saveSingleRefAsImage(standingsCaptureRef, `${activeGroup.name}_순위표`);
-              }}
-            >
-              <Text style={{ fontWeight: 'bold', color: '#1A73E8', fontSize: 14 }}>
-                🏅 {t('saveStandingsImage')}
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 60 }} keyboardShouldPersistTaps="always">
+        <View style={styles.leagueSection}>
+          {isBracketLocked && (
+            <View style={{ backgroundColor: '#FFF8E1', padding: 12, borderRadius: 10, borderWidth: 1, borderColor: '#FFE082', marginBottom: 14 }}>
+              <Text style={{ fontSize: 12, color: '#795548', fontWeight: 'bold', lineHeight: 18 }}>
+                {t('bracketLockedBanner')}
               </Text>
-            </TouchableOpacity>
+            </View>
+          )}
 
-            <TouchableOpacity
-              style={styles.exportOptionBtn}
-              onPress={() => {
-                setShowExportModal(false);
-                saveSingleRefAsImage(allScorecardsCaptureRef, `${activeGroup.name}_전체심판기록지`);
-              }}
-            >
-              <Text style={{ fontWeight: 'bold', color: '#188038', fontSize: 14 }}>
-                🗂️ {t('saveAllScorecards')}
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={styles.exportOptionBtn}
-              onPress={handleSaveIndividualScorecards}
-            >
-              <Text style={{ fontWeight: 'bold', color: '#188038', fontSize: 14 }}>
-                📄 {t('saveEachScorecard')}
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={styles.exportOptionBtn}
-              onPress={handleShareLeagueStandings}
-            >
-              <Text style={{ fontWeight: 'bold', color: '#333', fontSize: 14 }}>
-                📋 {t('export')} (텍스트 공유/복사)
-              </Text>
-            </TouchableOpacity>
-
-            {Platform.OS === 'web' && (
-              <TouchableOpacity
-                style={styles.exportOptionBtn}
-                onPress={() => {
-                  setShowExportModal(false);
-                  if (typeof window !== 'undefined') window.print();
-                }}
-              >
-                <Text style={{ fontWeight: 'bold', color: '#333', fontSize: 14 }}>{t('printBtn')}</Text>
+          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+            <Text style={[styles.sectionTitle, { marginBottom: 0 }]}>📌 [{activeSession?.name}] 명단 설정</Text>
+            {!isBracketLocked && (
+              <TouchableOpacity onPress={deleteActiveSession}>
+                <Text style={{ color: '#EA4335', fontSize: 12, fontWeight: 'bold' }}>{t('delGroup')}</Text>
               </TouchableOpacity>
             )}
-
-            <TouchableOpacity
-              style={{ backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center', marginTop: 8 }}
-              onPress={() => setShowExportModal(false)}
-            >
-              <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('close')}</Text>
-            </TouchableOpacity>
           </View>
-        </View>
-      </Modal>
 
-      {/* 모달 6: 전체 조 상위권 요약 */}
-      <Modal visible={showSummaryModal} transparent animationType="slide">
-        <View style={styles.modalBg}>
-          <View style={[styles.modalBox, { padding: 20, width: '94%', maxWidth: 520, maxHeight: '85%' }]}>
-            <Text style={[styles.sectionTitle, { fontSize: 18, marginBottom: 12 }]}>{t('allGroupsSummary')}</Text>
+          {!isBracketLocked && (
+            <>
+              <Text style={[styles.sectionTitle, { marginTop: 10 }]}>{t('loadFromDb')}</Text>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={{ marginBottom: 10, maxHeight: 50 }}
+                contentContainerStyle={{ alignItems: 'center' }}
+              >
+                <TouchableOpacity
+                  style={[styles.clubTab, !clubFilter && styles.clubTabActive]}
+                  onPress={() => setClubFilter(null)}
+                >
+                  <Text style={[styles.clubTabText, !clubFilter && styles.clubTabTextActive]}>{t('all')}</Text>
+                </TouchableOpacity>
+                {clubs.map((c) => (
+                  <TouchableOpacity
+                    key={c}
+                    style={[styles.clubTab, clubFilter === c && styles.clubTabActive]}
+                    onPress={() => setClubFilter(c)}
+                  >
+                    <Text style={[styles.clubTabText, clubFilter === c && styles.clubTabTextActive]}>
+                      {getDisplayClubName(c, t)}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </ScrollView>
 
-            <ScrollView style={{ maxHeight: 420 }}>
-              <View ref={summaryCaptureRef} collapsable={false} style={{ backgroundColor: '#fff', padding: 8 }}>
-                {sessions.length === 0 ? (
-                  <Text style={{ textAlign: 'center', color: '#888' }}>{t('noGroupsCreated')}</Text>
+              <Text style={styles.infoText}>{t('swipeInstruction')}</Text>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 15, paddingBottom: 5 }}>
+                {availablePlayers.length === 0 ? (
+                  <Text style={{ color: '#999', marginVertical: 10 }}>{t('noAvailablePlayers')}</Text>
                 ) : (
-                  sessions.map((g) => {
-                    const gMatchMap = {};
-                    (g.matches || []).forEach((m) => {
-                      gMatchMap[getMatchKey(m.p1, m.p2)] = m;
-                    });
-                    const gStandings = calculateStandingsData(
-                      g.players || [],
-                      g.matches || [],
-                      rankingSystem,
-                      gMatchMap,
-                      g.tieBreakers || {}
-                    );
-
-                    return (
-                      <View
-                        key={g.id}
-                        style={{
-                          borderWidth: 1,
-                          borderColor: '#d2e3fc',
-                          borderRadius: 10,
-                          padding: 12,
-                          marginBottom: 10,
-                          backgroundColor: '#f8fbff'
-                        }}
-                      >
-                        <Text style={{ fontSize: 15, fontWeight: 'bold', color: '#1A73E8', marginBottom: 6 }}>
-                          {g.name} ({(g.players || []).length}명)
-                        </Text>
-                        {gStandings.length === 0 ? (
-                          <Text style={{ fontSize: 12, color: '#888' }}>{t('noPlayersRegistered')}</Text>
-                        ) : (
-                          gStandings.map((row) => (
-                            <Text key={row.name} style={{ fontSize: 13, color: '#222', marginBottom: 3 }}>
-                              {t('leagueRankLine', {
-                                rank: row.rank,
-                                name: row.name,
-                                win: row.win,
-                                lose: row.lose,
-                                pts: row.scoreSum
-                              })}
-                            </Text>
-                          ))
-                        )}
-                      </View>
-                    );
-                  })
+                  availablePlayers.map((pName) => (
+                    <TouchableOpacity key={`avail-${pName}`} style={[styles.inactiveTag, { marginBottom: 0 }]} onPress={() => addPlayer(pName)}>
+                      <Text style={{ color: '#555' }}>{pName} +</Text>
+                    </TouchableOpacity>
+                  ))
                 )}
-              </View>
-            </ScrollView>
+              </ScrollView>
+            </>
+          )}
 
-            <View style={{ flexDirection: 'row', gap: 10, marginTop: 14 }}>
+          <Text style={[styles.sectionTitle, { marginTop: 8 }]}>
+            {t('confirmedPlayers', { groupName: activeSession?.name || '', count: leaguePlayers.length })}
+          </Text>
+          <View style={[styles.tagWrap, { minHeight: 50, padding: 10, backgroundColor: '#f9f9f9', borderRadius: 8 }]}>
+            {leaguePlayers.length === 0 ? <Text style={{ color: '#999' }}>{t('noSelectedPlayers')}</Text> : null}
+            {leaguePlayers.map((p) => (
               <TouchableOpacity
-                style={{ flex: 1, backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                onPress={() => setShowSummaryModal(false)}
+                key={`selected-${p}`}
+                disabled={isBracketLocked}
+                style={[styles.tag, isBracketLocked && { opacity: 0.85 }]}
+                onPress={() => removePlayer(p)}
               >
-                <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('close')}</Text>
+                <Text>{isBracketLocked ? p : `${p} ✕`}</Text>
               </TouchableOpacity>
+            ))}
+          </View>
+
+          {matches.length > 0 ? (
+            <View style={{ flexDirection: 'row', marginTop: 20, gap: 10 }}>
               <TouchableOpacity
-                style={{ flex: 1, backgroundColor: '#1A73E8', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                onPress={() => saveSingleRefAsImage(summaryCaptureRef, '전체조_상위권요약')}
+                style={[styles.genBtn, { flex: 1, backgroundColor: '#34A853' }]}
+                onPress={() => setViewMode('board')}
               >
-                <Text style={{ fontWeight: 'bold', color: '#fff' }}>{t('saveSummaryImage')}</Text>
+                <Text style={styles.genBtnText}>{t('enterBoardBtn', { groupName: activeSession?.name || '' })}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={[styles.genBtn, { backgroundColor: '#EA4335' }]} onPress={resetMatches}>
+                <Text style={styles.genBtnText}>{t('resetBoardBtn')}</Text>
               </TouchableOpacity>
             </View>
+          ) : (
+            <TouchableOpacity style={[styles.genBtn, { marginTop: 20 }]} onPress={generateSchedule}>
+              <Text style={styles.genBtnText}>{t('genMatchesBtn')}</Text>
+            </TouchableOpacity>
+          )}
+
+          {/* 대진표 완료 후에도 항상 선택 가능한 순위 산정 기준 (승점제 / 승패제) */}
+          <Text style={[styles.sectionTitle, { marginTop: 28 }]}>{t('rankingMethodTitle')}</Text>
+          <View style={styles.radioGroup}>
+            <TouchableOpacity
+              style={[styles.radioBtn, rankingSystem === 'points' && styles.radioBtnActive]}
+              onPress={() => setRankingSystem('points')}
+            >
+              <Text style={[styles.radioText, rankingSystem === 'points' && styles.radioTextActive]}>
+                {t('rankPoints')}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.radioBtn, rankingSystem === 'wins' && styles.radioBtnActive]}
+              onPress={() => setRankingSystem('wins')}
+            >
+              <Text style={[styles.radioText, rankingSystem === 'wins' && styles.radioTextActive]}>
+                {t('rankWins')}
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          <View style={{ marginTop: 24, borderTopWidth: 1, borderColor: '#eee', paddingTop: 18 }}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <Text style={styles.sectionTitle}>{t('savedGroupsInfo')}</Text>
+              <TouchableOpacity style={styles.saveGroupBtn} onPress={saveTemplate}>
+                <Text style={styles.saveGroupBtnText}>{t('saveCurrentList')}</Text>
+              </TouchableOpacity>
+            </View>
+            {savedTemplates.length === 0 ? (
+              <Text style={{ color: '#999', textAlign: 'center', padding: 10 }}>{t('noSavedGroups')}</Text>
+            ) : (
+              savedTemplates.map((template, index) => (
+                <View key={template.id} style={styles.groupRow}>
+                  <Text style={styles.groupName}>{t('template', { index: index + 1 })}</Text>
+                  <Text style={styles.groupPlayers} numberOfLines={2}>
+                    {template.players.join(', ')}
+                  </Text>
+                  <View style={styles.groupActionBtnWrap}>
+                    {!isBracketLocked && (
+                      <TouchableOpacity style={styles.groupLoadBtn} onPress={() => loadTemplate(template.players)}>
+                        <Text style={styles.groupActionText}>{t('load')}</Text>
+                      </TouchableOpacity>
+                    )}
+                    <TouchableOpacity style={styles.groupDelBtn} onPress={() => deleteTemplate(template.id)}>
+                      <Text style={styles.groupActionText}>{t('delete')}</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ))
+            )}
           </View>
         </View>
-      </Modal>
+      </ScrollView>
+
+      {/* 조 추가 모달 */}
+      {isAddSessionModal && (
+        <Modal visible={true} transparent animationType="none" onRequestClose={() => setIsAddSessionModal(false)}>
+          <View style={styles.modalBg}>
+            <View style={[styles.modalBox, { padding: 24 }]}>
+              <Text style={styles.sectionTitle}>{t('groupNameInputTitle')}</Text>
+              <TextInput
+                style={[styles.input, { flex: 0, width: '100%', marginBottom: 20 }]}
+                placeholder={t('groupNamePlaceholder')}
+                placeholderTextColor="#999"
+                value={sessionNameInput}
+                onChangeText={setSessionNameInput}
+                maxLength={15}
+              />
+              <View style={{ flexDirection: 'row', gap: 12 }}>
+                <TouchableOpacity
+                  style={[styles.actionBtn, { backgroundColor: '#ccc', padding: 12, borderRadius: 8, flex: 1 }]}
+                  onPress={() => setIsAddSessionModal(false)}
+                >
+                  <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('cancel')}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.actionBtn, { backgroundColor: '#34A853', padding: 12, borderRadius: 8, flex: 1 }]}
+                  onPress={addNewSession}
+                >
+                  <Text style={{ color: '#fff', fontWeight: 'bold' }}>{t('add')}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+      )}
     </View>
   );
 }
 
-// Part 9. 리그전(조별 예선) 화면 (LeagueScreen) 끝까지
+// Part 9. 리그전(조별 예선) 편성 및 실시간 현황판 끝까지
 
 
 
 
 
-
-// Part 10. 전역 스타일시트 (StyleSheet)
-// 주요 내용: 앱 전체 화면 레이아웃, 상단 헤더 및 권한 배지, 모달, 공용 선수 DB 카드 및 클럽 탭, 리그전 교차표·점수 입력·순위표·기록지, 토너먼트 브래킷 대진 카드 등 전체 UI 스타일 정의.
+// Part 10. 전체 UI 스타일시트
+// 주요 내용: 앱 전반의 레이아웃, 모바일 반응형 상단 헤더(topAuthHeader), 버튼, 입력창, 모달, 대진표 트리, 리그전 그리드 표 스타일 정의.
 
 const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-    backgroundColor: '#f4f6f9'
-  },
-  container: {
-    flex: 1,
-    backgroundColor: '#f4f6f9'
-  },
-  screenContainer: {
-    flex: 1,
-    backgroundColor: '#f4f6f9'
-  },
+  safeArea: { flex: 1, backgroundColor: '#fcfcfc' },
+  container: { flex: 1 },
+  screenContainer: { flex: 1, width: '100%', maxWidth: '100%', overflow: 'hidden' },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: '#fff',
-    paddingHorizontal: 14,
-    paddingVertical: 12,
+    padding: 15,
     borderBottomWidth: 1,
-    borderColor: '#e0e0e0',
-    elevation: 2
-  },
-  backBtn: {
-    fontSize: 14,
-    fontWeight: 'bold',
-    color: '#1A73E8',
-    paddingVertical: 4,
-    paddingRight: 8
-  },
-  headerTitle: {
-    fontSize: 17,
-    fontWeight: 'bold',
-    color: '#202124',
-    textAlign: 'center'
+    borderColor: '#ddd',
+    backgroundColor: '#fff'
   },
   topAuthHeader: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
     flexWrap: 'wrap',
-    gap: 8,
-    backgroundColor: '#fff',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    width: '100%',
     paddingHorizontal: 12,
     paddingVertical: 10,
+    gap: 6,
+    backgroundColor: '#fff',
     borderBottomWidth: 1,
-    borderColor: '#e0e0e0'
+    borderColor: '#eee'
   },
   headerActionGroup: {
     flexDirection: 'row',
-    alignItems: 'center',
     flexWrap: 'wrap',
-    gap: 6
+    alignItems: 'center',
+    gap: 6,
+    maxWidth: '100%'
   },
   headerActionBtn: {
-    backgroundColor: '#f1f3f4',
     paddingVertical: 6,
     paddingHorizontal: 10,
-    borderRadius: 14,
+    borderRadius: 16,
+    backgroundColor: '#f0f0f0',
     borderWidth: 1,
-    borderColor: '#dadce0'
+    borderColor: '#ddd'
   },
   adminInfoBadge: {
-    paddingVertical: 5,
+    paddingVertical: 6,
     paddingHorizontal: 10,
-    borderRadius: 14,
+    borderRadius: 16,
     borderWidth: 1,
-    maxWidth: 230
-  },
-  langSwitchBtnInline: {
-    backgroundColor: '#f1f3f4',
-    paddingVertical: 5,
-    paddingHorizontal: 10,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: '#dadce0'
-  },
-  langSwitchText: {
-    fontSize: 12,
-    fontWeight: 'bold',
-    color: '#3c4043'
-  },
-  homeContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: 20,
-    paddingBottom: 40
-  },
-  mainLogo: {
-    fontSize: 56,
-    marginBottom: 10
-  },
-  mainTitle: {
-    fontSize: 22,
-    fontWeight: 'bold',
-    color: '#202124'
+    maxWidth: '100%',
+    flexShrink: 1
   },
   dashboardLockSummaryPill: {
-    backgroundColor: '#fff5f5',
-    borderWidth: 1,
-    borderColor: '#f5c2c7',
     paddingVertical: 6,
     paddingHorizontal: 14,
-    borderRadius: 18,
-    marginBottom: 22
+    borderRadius: 16,
+    backgroundColor: '#FFF8E1',
+    borderWidth: 1,
+    borderColor: '#FFE082',
+    marginBottom: 20
   },
   dashboardLockSummaryText: {
     fontSize: 12,
     fontWeight: 'bold',
-    color: '#B91C1C'
+    color: '#8D6E63',
+    textAlign: 'center'
   },
-  menuBtn: {
-    backgroundColor: '#34A853',
-    paddingVertical: 18,
-    paddingHorizontal: 20,
-    borderRadius: 14,
-    alignItems: 'center',
-    marginBottom: 14,
-    elevation: 2
+  backBtn: { fontSize: 14, color: '#1A73E8', fontWeight: 'bold' },
+  headerTitle: { fontSize: 17, fontWeight: 'bold', color: '#333' },
+  homeContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20 },
+  smallBadge: {
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    borderRadius: 20,
+    backgroundColor: '#f0f0f0',
+    borderWidth: 1,
+    borderColor: '#ddd'
   },
-  menuBtnText: {
-    fontSize: 17,
-    fontWeight: 'bold',
-    color: '#fff'
+  langSwitchBtn: {
+    position: 'absolute',
+    top: 20,
+    right: 20,
+    backgroundColor: '#f0f0f0',
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: '#ddd'
   },
+  langSwitchBtnInline: {
+    backgroundColor: '#f0f0f0',
+    paddingVertical: 6,
+    paddingHorizontal: 11,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#ddd'
+  },
+  langSwitchText: { fontSize: 12, fontWeight: 'bold', color: '#333' },
+  mainLogo: { fontSize: 56, marginBottom: 8 },
+  mainTitle: { fontSize: 24, fontWeight: 'bold', marginBottom: 30, color: '#333' },
+  menuBtn: { width: '100%', backgroundColor: '#34A853', padding: 18, borderRadius: 15, marginBottom: 14, elevation: 3 },
+  menuBtnText: { color: '#fff', fontSize: 17, fontWeight: 'bold', textAlign: 'center' },
   manualMenuBtn: {
     width: '100%',
-    backgroundColor: '#fff',
-    paddingVertical: 14,
-    paddingHorizontal: 20,
-    borderRadius: 12,
-    alignItems: 'center',
-    borderWidth: 1.5,
-    borderColor: '#dadce0'
+    backgroundColor: '#f8f9fa',
+    padding: 15,
+    borderRadius: 15,
+    borderWidth: 1,
+    borderColor: '#ddd',
+    elevation: 1
   },
-  manualMenuBtnText: {
-    fontSize: 15,
-    fontWeight: 'bold',
-    color: '#3c4043'
-  },
-  manualContent: {
-    padding: 18,
-    paddingBottom: 80
-  },
-  manualSection: {
-    marginBottom: 20
-  },
+  manualMenuBtnText: { color: '#555', fontSize: 15, fontWeight: 'bold', textAlign: 'center' },
+  manualContent: { padding: 20, paddingBottom: 50 },
+  manualSection: { marginBottom: 28 },
   manualSectionTitle: {
     fontSize: 17,
     fontWeight: 'bold',
     color: '#1A73E8',
+    marginBottom: 12,
     borderBottomWidth: 2,
     borderColor: '#1A73E8',
-    paddingBottom: 6,
-    marginBottom: 10
+    paddingBottom: 5
   },
-  manualBox: {
+  manualBox: { backgroundColor: '#fff', padding: 15, borderRadius: 10, borderWidth: 1, borderColor: '#eee', elevation: 1 },
+  manualText: { fontSize: 14, color: '#444', lineHeight: 22, marginBottom: 8 },
+  boldText: { fontWeight: 'bold', color: '#222' },
+  cardBox: {
     backgroundColor: '#fff',
-    padding: 14,
+    padding: 16,
     borderRadius: 12,
     borderWidth: 1,
     borderColor: '#e0e0e0',
-    gap: 8
+    marginBottom: 16
   },
-  manualText: {
-    fontSize: 14,
-    color: '#333',
-    lineHeight: 21
-  },
-  boldText: {
-    fontWeight: 'bold',
-    color: '#111'
-  },
-  sectionTitle: {
-    fontSize: 16,
-    fontWeight: 'bold',
-    color: '#202124'
-  },
-  fieldLabel: {
-    fontSize: 13,
-    fontWeight: 'bold',
-    color: '#444',
-    marginBottom: 6
-  },
+  fieldLabel: { fontSize: 13, fontWeight: 'bold', color: '#333', marginBottom: 6, marginLeft: 2 },
+  inputRow: { flexDirection: 'row', marginBottom: 10 },
+  inputRowBox: { flexDirection: 'row', marginBottom: 10, backgroundColor: '#f5f5f5', padding: 10, borderRadius: 8 },
   input: {
     flex: 1,
-    height: 44,
+    borderBottomWidth: 2,
+    borderColor: '#1A73E8',
+    marginRight: 8,
+    padding: 8,
+    fontSize: 15,
+    color: '#333',
+    minHeight: 42
+  },
+  addBtn: { backgroundColor: '#1A73E8', paddingHorizontal: 15, justifyContent: 'center', alignItems: 'center', borderRadius: 8, minHeight: 42 },
+  addBtnText: { color: '#fff', fontWeight: 'bold', fontSize: 13 },
+  importBtn: { backgroundColor: '#f0f0f0', padding: 10, borderRadius: 8, marginBottom: 15, alignItems: 'center' },
+  importBtnText: { color: '#555', fontSize: 13, fontWeight: 'bold' },
+  tagWrap: { flexDirection: 'row', flexWrap: 'wrap' },
+  tag: {
+    backgroundColor: '#eef2f6',
+    padding: 10,
+    borderRadius: 20,
+    marginRight: 8,
+    marginBottom: 8,
+    borderWidth: 1,
+    borderColor: '#d1e3f8'
+  },
+  inactiveTag: {
+    backgroundColor: '#fff',
+    padding: 10,
+    borderRadius: 20,
+    marginRight: 8,
+    marginBottom: 8,
     borderWidth: 1,
     borderColor: '#ccc',
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    fontSize: 14,
-    color: '#222',
-    backgroundColor: '#fff'
+    borderStyle: 'dashed'
   },
-  addBtn: {
-    height: 44,
-    backgroundColor: '#1A73E8',
-    borderRadius: 8,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: 14
-  },
-  addBtnText: {
-    color: '#fff',
-    fontWeight: 'bold',
-    fontSize: 14
-  },
-  genBtn: {
-    backgroundColor: '#1A73E8',
-    paddingVertical: 14,
-    paddingHorizontal: 18,
-    borderRadius: 10,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  genBtnText: {
-    color: '#fff',
-    fontWeight: 'bold',
-    fontSize: 15
-  },
-  modalBg: {
+  sectionTitle: { fontSize: 16, fontWeight: 'bold', marginBottom: 10, color: '#1A73E8' },
+  infoText: { fontSize: 13, color: '#666', marginBottom: 10 },
+  radioGroup: { flexDirection: 'row', marginBottom: 15 },
+  radioBtn: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.5)',
+    paddingVertical: 12,
+    borderWidth: 1,
+    borderColor: '#ccc',
+    alignItems: 'center',
+    marginHorizontal: 5,
+    borderRadius: 8,
+    backgroundColor: '#f9f9f9'
+  },
+  radioBtnActive: { borderColor: '#1A73E8', backgroundColor: '#eef2f6' },
+  radioText: { fontSize: 13, color: '#555', fontWeight: 'bold' },
+  radioTextActive: { color: '#1A73E8' },
+  seedRow: { marginBottom: 14, paddingBottom: 10, borderBottomWidth: 1, borderColor: '#eee' },
+  seedLabel: { fontSize: 14, marginBottom: 8, color: '#333', fontWeight: '600' },
+  smallTag: {
+    backgroundColor: '#f0f0f0',
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 20,
+    marginRight: 8,
+    borderWidth: 1,
+    borderColor: '#ddd'
+  },
+  genBtn: { backgroundColor: '#1A73E8', padding: 15, borderRadius: 8, alignItems: 'center', justifyContent: 'center', elevation: 2 },
+  genBtnText: { color: '#fff', fontWeight: 'bold', fontSize: 16 },
+  modalBg: { flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center' },
+  modalBox: { width: '90%', maxWidth: 460, backgroundColor: '#fff', padding: 24, borderRadius: 15, alignItems: 'stretch' },
+  winnerBtn: { backgroundColor: '#1A73E8', padding: 15, borderRadius: 10, width: '45%', alignItems: 'center' },
+  winnerBtnText: { color: '#fff', fontWeight: 'bold', fontSize: 16 },
+  bracketBoard: { backgroundColor: '#ffffff', minHeight: 650, padding: 15, alignSelf: 'flex-start' },
+  roundColumn: { width: 140, marginRight: 35, alignItems: 'center' },
+  roundTitle: {
+    fontSize: 14,
+    fontWeight: 'bold',
+    color: '#1A73E8',
+    marginBottom: 18,
+    backgroundColor: '#eef2f6',
+    paddingHorizontal: 14,
+    paddingVertical: 5,
+    borderRadius: 15
+  },
+  matchesColumn: { flex: 1, justifyContent: 'space-around', width: '100%' },
+  matchWrapper: { flexDirection: 'row', alignItems: 'center', marginVertical: 10 },
+  treeMatchCard: {
+    backgroundColor: '#fff',
+    width: 130,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#ccc',
+    overflow: 'hidden',
+    elevation: 2
+  },
+  playerSlot: { paddingVertical: 8, paddingHorizontal: 5, alignItems: 'center', backgroundColor: '#fdfdfd' },
+  winnerSlot: { backgroundColor: '#34A853' },
+  treeDivider: { height: 1, backgroundColor: '#eee', width: '100%' },
+  treePlayerText: { fontSize: 13, color: '#333' },
+  connectorLine: { height: 2, width: 35, backgroundColor: '#ccc', position: 'absolute', right: -35 },
+  leagueSection: { padding: 15, backgroundColor: '#fff', borderBottomWidth: 1, borderColor: '#eee' },
+  captureTitle: { fontSize: 18, fontWeight: 'bold', textAlign: 'center', marginBottom: 20, color: '#333' },
+  gridContainer: { paddingHorizontal: 15, width: '100%' },
+  row: { flexDirection: 'row' },
+  cell: {
+    width: 65,
+    height: 40,
+    borderWidth: 0.5,
+    borderColor: '#ddd',
     justifyContent: 'center',
     alignItems: 'center',
-    padding: 16
+    flexShrink: 0
   },
-  modalBox: {
-    width: '100%',
-    maxWidth: 440,
+  headerCell: { backgroundColor: '#f8f9fa' },
+  headerText: { fontSize: 10, fontWeight: 'bold', textAlign: 'center' },
+  labelCell: { backgroundColor: '#f8f9fa', paddingHorizontal: 2 },
+  labelText: { fontSize: 11, fontWeight: 'bold', textAlign: 'center' },
+  gridScore: { fontSize: 13, fontWeight: 'bold', color: '#1A73E8' },
+  rankSection: { padding: 15, marginTop: 10 },
+  rankRow: { flexDirection: 'row', paddingVertical: 10, borderBottomWidth: 0.5, borderColor: '#eee', alignItems: 'center' },
+  leagueMatchCard: {
     backgroundColor: '#fff',
-    borderRadius: 16,
-    padding: 20,
-    elevation: 5
-  },
-  clubTabChip: {
-    paddingVertical: 7,
-    paddingHorizontal: 13,
-    borderRadius: 18,
-    backgroundColor: '#f1f3f4',
+    marginHorizontal: 15,
+    marginBottom: 8,
+    padding: 15,
+    borderRadius: 10,
+    elevation: 1,
     borderWidth: 1,
-    borderColor: '#dadce0'
+    borderColor: '#eee'
   },
-  clubTabChipActive: {
-    backgroundColor: '#1A73E8',
+  matchInfo: { fontSize: 12, color: '#1A73E8', marginBottom: 10 },
+  leagueMatchPlayer: { flex: 1, textAlign: 'center', fontWeight: '600', fontSize: 15 },
+  scoreControl: { flexDirection: 'row', alignItems: 'center' },
+  scoreBtn: {
+    width: 28,
+    height: 28,
+    backgroundColor: '#f0f0f0',
+    borderRadius: 14,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#ddd'
+  },
+  scoreBtnText: { fontSize: 16, fontWeight: 'bold', color: '#555' },
+  scoreInput: {
+    width: 34,
+    textAlign: 'center',
+    fontSize: 18,
+    color: '#333',
+    fontWeight: 'bold',
+    padding: 0,
+    marginHorizontal: 3,
+    borderBottomWidth: 1,
     borderColor: '#1A73E8'
   },
-  clubTabText: {
-    fontSize: 13,
-    fontWeight: 'bold',
-    color: '#444'
+  actionBtn: { justifyContent: 'center', alignItems: 'center' },
+  clubTabChip: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 20,
+    backgroundColor: '#f0f0f0',
+    borderWidth: 1,
+    borderColor: '#ddd'
   },
-  clubTabTextActive: {
-    color: '#fff'
+  clubTabChipActive: { backgroundColor: '#1A73E8', borderColor: '#1A73E8' },
+  clubTab: {
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    marginRight: 8,
+    borderRadius: 20,
+    backgroundColor: '#f0f0f0',
+    borderWidth: 1,
+    borderColor: '#ddd',
+    alignSelf: 'center'
+  },
+  clubTabActive: { backgroundColor: '#1A73E8', borderColor: '#1A73E8' },
+  clubTabText: { fontSize: 13, fontWeight: 'bold', color: '#555' },
+  clubTabTextActive: { color: '#fff' },
+  addingToClubHint: {
+    fontSize: 13,
+    color: '#34A853',
+    fontWeight: 'bold',
+    marginBottom: 12,
+    backgroundColor: '#EAF3DE',
+    padding: 10,
+    borderRadius: 8,
+    textAlign: 'center'
   },
   playerDbCard: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     backgroundColor: '#fff',
-    paddingVertical: 12,
-    paddingHorizontal: 14,
+    paddingVertical: 11,
+    paddingHorizontal: 12,
     borderRadius: 10,
     marginBottom: 8,
     borderWidth: 1,
-    borderColor: '#e0e0e0'
+    borderColor: '#e6e6e6'
   },
   exportOptionBtn: {
-    backgroundColor: '#f8f9fa',
-    paddingVertical: 13,
-    paddingHorizontal: 14,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: '#e0e0e0',
-    marginBottom: 8
-  },
-  groupTabBtn: {
-    paddingVertical: 7,
-    paddingHorizontal: 14,
-    borderRadius: 18,
-    backgroundColor: '#f1f3f4',
-    borderWidth: 1,
-    borderColor: '#dadce0'
-  },
-  groupTabBtnActive: {
-    backgroundColor: '#1A73E8',
-    borderColor: '#1A73E8'
-  },
-  groupTabText: {
-    fontSize: 13,
-    fontWeight: 'bold',
-    color: '#444'
-  },
-  groupTabTextActive: {
-    color: '#fff'
-  },
-  lockedBannerBox: {
-    backgroundColor: '#fff5f5',
-    paddingVertical: 8,
-    paddingHorizontal: 14,
-    borderBottomWidth: 1,
-    borderColor: '#f5c2c7'
-  },
-  lockedBannerText: {
-    fontSize: 12,
-    fontWeight: 'bold',
-    color: '#B91C1C',
-    lineHeight: 17
-  },
-  cardBox: {
-    backgroundColor: '#fff',
-    borderRadius: 14,
-    padding: 15,
-    marginBottom: 14,
-    borderWidth: 1,
-    borderColor: '#e0e0e0',
-    elevation: 1
-  },
-  modeToggleBtn: {
-    flex: 1,
-    paddingVertical: 10,
+    paddingVertical: 14,
     paddingHorizontal: 10,
-    borderRadius: 8,
-    backgroundColor: '#f1f3f4',
-    borderWidth: 1,
-    borderColor: '#dadce0',
-    alignItems: 'center'
-  },
-  modeToggleBtnActive: {
-    backgroundColor: '#e8f0fe',
-    borderColor: '#1A73E8'
-  },
-  modeToggleText: {
-    fontSize: 13,
-    fontWeight: 'bold',
-    color: '#555'
-  },
-  modeToggleTextActive: {
-    color: '#1A73E8'
-  },
-  toolChipBtn: {
-    backgroundColor: '#fff',
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: '#dadce0'
-  },
-  bracketMatchCard: {
-    backgroundColor: '#fff',
-    borderRadius: 10,
-    borderWidth: 1.5,
-    borderColor: '#dadce0',
-    overflow: 'hidden',
-    elevation: 1
-  },
-  bracketPlayerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 10,
-    paddingVertical: 10,
-    minHeight: 40
-  },
-  scorecardCell: {
-    borderRightWidth: 1,
-    borderColor: '#333',
-    paddingVertical: 6,
-    paddingHorizontal: 4,
-    fontSize: 11,
-    textAlign: 'center',
-    color: '#222'
-  },
-  playerChipAvail: {
-    backgroundColor: '#f8fbff',
-    borderWidth: 1,
-    borderColor: '#c2dbff',
-    borderRadius: 10,
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-    alignItems: 'center'
-  },
-  playerChipSelected: {
-    backgroundColor: '#eaf3de',
-    borderWidth: 1,
-    borderColor: '#81c784',
-    borderRadius: 16,
-    paddingVertical: 6,
-    paddingHorizontal: 12
-  },
-  matrixHeaderCell: {
-    borderRightWidth: 1,
-    borderBottomWidth: 1.5,
-    borderColor: '#333',
-    paddingVertical: 8,
-    paddingHorizontal: 4,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: '#f1f3f4'
-  },
-  matrixCell: {
-    borderRightWidth: 1,
-    borderBottomWidth: 1,
-    borderColor: '#333',
-    paddingVertical: 8,
-    paddingHorizontal: 4,
-    justifyContent: 'center',
-    alignItems: 'center',
-    minHeight: 36
-  },
-  matrixDiagCell: {
-    borderRightWidth: 1,
-    borderBottomWidth: 1,
-    borderColor: '#333',
-    paddingVertical: 8,
-    paddingHorizontal: 4,
-    justifyContent: 'center',
-    alignItems: 'center',
-    minHeight: 36,
-    backgroundColor: '#e9ecef'
-  },
-  scoreInputBox: {
-    width: 44,
-    height: 38,
-    borderWidth: 1.5,
-    borderColor: '#1A73E8',
-    borderRadius: 8,
-    textAlign: 'center',
-    fontSize: 16,
-    fontWeight: 'bold',
-    color: '#111',
-    backgroundColor: '#fff'
-  },
-  standingHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#f1f3f4',
-    paddingVertical: 8,
-    paddingHorizontal: 6,
-    borderTopWidth: 1,
-    borderBottomWidth: 1.5,
-    borderColor: '#ccc'
-  },
-  standingRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 9,
-    paddingHorizontal: 6,
     borderBottomWidth: 1,
     borderColor: '#eee'
   },
-  scorecardPrintBox: {
-    width: 356,
-    backgroundColor: '#fff',
-    borderWidth: 1.5,
-    borderColor: '#222',
-    borderRadius: 6,
-    padding: 10
-  }
+  exportListItem: { paddingVertical: 15, borderBottomWidth: 1, borderColor: '#eee' },
+  exportListText: { fontSize: 16, color: '#333', fontWeight: '500' },
+  sortBtn: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 15, borderWidth: 1, borderColor: '#ddd', marginLeft: 5 },
+  sortBtnText: { fontSize: 11, color: '#555', fontWeight: 'bold' },
+  sessionTabContainer: { backgroundColor: '#fff', paddingVertical: 10, borderBottomWidth: 1, borderColor: '#ddd' },
+  sessionTab: {
+    paddingVertical: 8,
+    paddingHorizontal: 18,
+    borderRadius: 20,
+    backgroundColor: '#f0f0f0',
+    marginRight: 10,
+    borderWidth: 1,
+    borderColor: '#ccc'
+  },
+  sessionTabActive: { backgroundColor: '#1A73E8', borderColor: '#1A73E8' },
+  sessionTabText: { fontSize: 14, fontWeight: 'bold', color: '#555' },
+  sessionTabTextActive: { color: '#fff' },
+  sessionTabAdd: {
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    borderRadius: 20,
+    backgroundColor: '#eef2f6',
+    borderWidth: 1,
+    borderColor: '#1A73E8',
+    borderStyle: 'dashed',
+    justifyContent: 'center'
+  },
+  sessionTabAddText: { color: '#1A73E8', fontWeight: 'bold', fontSize: 13 },
+  summaryBtn: {
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    borderRadius: 20,
+    backgroundColor: '#FBE9E7',
+    borderWidth: 1,
+    borderColor: '#FF7043',
+    marginLeft: 12,
+    justifyContent: 'center'
+  },
+  summaryBtnText: { color: '#D84315', fontWeight: 'bold', fontSize: 13 },
+  saveGroupBtn: { backgroundColor: '#1A73E8', paddingVertical: 8, paddingHorizontal: 12, borderRadius: 20, elevation: 1 },
+  saveGroupBtnText: { color: '#fff', fontSize: 12, fontWeight: 'bold' },
+  groupRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#f9f9f9',
+    padding: 12,
+    borderRadius: 8,
+    marginBottom: 8,
+    borderWidth: 1,
+    borderColor: '#eee'
+  },
+  groupName: { width: 70, fontWeight: 'bold', color: '#1A73E8', fontSize: 13 },
+  groupPlayers: { flex: 1, fontSize: 12, color: '#555', paddingRight: 10 },
+  groupActionBtnWrap: { flexDirection: 'row' },
+  groupLoadBtn: { backgroundColor: '#34A853', paddingVertical: 6, paddingHorizontal: 10, borderRadius: 5, marginRight: 5 },
+  groupDelBtn: { backgroundColor: '#EA4335', paddingVertical: 6, paddingHorizontal: 10, borderRadius: 5 },
+  groupActionText: { color: '#fff', fontSize: 11, fontWeight: 'bold' },
+  actionBtn3: {
+    flex: 1,
+    paddingVertical: 14,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    elevation: 2
+  },
+  actionBtn3Text: { color: '#fff', fontWeight: 'bold', fontSize: 13 }
 });
 
-// Part 10. 전역 스타일시트 (StyleSheet) 끝까지
+// Part 10. 전체 UI 스타일시트 끝까지
