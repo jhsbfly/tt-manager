@@ -7,6 +7,7 @@ import {
   View,
   TextInput,
   TouchableOpacity,
+  Pressable,
   ScrollView,
   FlatList,
   Modal,
@@ -14,8 +15,7 @@ import {
   Share,
   Platform,
   Keyboard,
-  KeyboardAvoidingView,
-  AppState
+  KeyboardAvoidingView
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { captureRef } from 'react-native-view-shot';
@@ -38,9 +38,6 @@ import {
   deleteDoc,
   addDoc,
   getDocs,
-  getDocFromServer,
-  getDocsFromServer,
-  enableNetwork,
   onSnapshot,
   runTransaction,
   serverTimestamp
@@ -893,7 +890,7 @@ const TournamentContext = createContext();
 
 
 // Part 4. 루트 App 컴포넌트 — 인증·DB 실시간 동기화 및 로그인/가입 모달
-// 주요 내용: 웹 브라우저 스크롤·인쇄(@media print) CSS 주입 및 과거 캐시/서비스워커 정리, 최초 접속·재접속 시 Firestore 서버 강제 최신 동기화(getDocFromServer, enableNetwork), Firebase Auth 상태 및 userRoles, global/playerDB, 선택된 tournaments/{id} 실시간 구독(onSnapshot), 운영자 로그인 모달(isLoginModal) 및 신규 운영자 계정 신청 화면(isSignupScreen).
+// 주요 내용: 웹 브라우저 스크롤·인쇄(@media print) CSS 주입 및 과거 캐시/서비스워커 정리, Firebase Auth 상태 및 userRoles, global/playerDB, 선택된 tournaments/{id} 실시간 구독(onSnapshot), 운영자 로그인 모달(isLoginModal) 및 신규 운영자 계정 신청 화면(isSignupScreen).
 
 function createDefaultLeagueSessions() {
   return [{ id: 'g1', name: '1조', players: [], matches: [], tieBreakers: {} }];
@@ -1130,42 +1127,12 @@ export default function App() {
     };
   }, []);
 
-  // 3-A. 서버 직통 최신 공용 선수 DB 강제 동기화 함수 (로컬 캐시 우회)
-  const syncGlobalPlayersFromServer = useCallback(async () => {
-    try {
-      await enableNetwork(db).catch(() => {});
-      const snap = await getDocFromServer(doc(db, 'global', 'playerDB'));
-      hasServerSyncedGlobalRef.current = true;
-      if (snap.exists()) {
-        setGlobalDbExists(true);
-        const data = snap.data();
-        const rawPlayers = Array.isArray(data.players)
-          ? data.players
-          : data.players
-          ? JSON.parse(data.players)
-          : [];
-        setGlobalPlayers(sortPlayers(rawPlayers));
-      } else {
-        setGlobalDbExists(false);
-        setGlobalPlayers([]);
-      }
-    } catch (err) {
-      console.warn('Global PlayerDB server sync fallback:', err?.message || err);
-    }
-  }, []);
-
-  // 3-B. 전체 대회 공용 선수 관리 DB 실시간 구독 (global/playerDB)
+  // 3. 전체 대회 공용 선수 관리 DB 실시간 구독 (global/playerDB)
   useEffect(() => {
     const unsubGlobalPlayers = onSnapshot(
       doc(db, 'global', 'playerDB'),
-      { includeMetadataChanges: true },
       (docSnap) => {
-        if (docSnap.metadata?.fromCache && !hasServerSyncedGlobalRef.current && !docSnap.exists()) {
-          return;
-        }
-        if (!docSnap.metadata?.fromCache) {
-          hasServerSyncedGlobalRef.current = true;
-        }
+        hasServerSyncedGlobalRef.current = true;
         if (docSnap.exists()) {
           setGlobalDbExists(true);
           const data = docSnap.data();
@@ -1188,120 +1155,7 @@ export default function App() {
     return () => unsubGlobalPlayers();
   }, []);
 
-  // 4-A. 선택된 대회 데이터 서버 직통 강제 동기화 함수
-  const syncActiveTourneyFromServer = useCallback(
-    async (targetId) => {
-      if (!targetId) return;
-      try {
-        await enableNetwork(db).catch(() => {});
-        const snap = await getDocFromServer(doc(db, 'tournaments', targetId));
-        if (snap.exists()) {
-          const data = snap.data();
-          setTourneyName(data.name || '');
-
-          const rawLeague = Array.isArray(data.leagueSessions)
-            ? data.leagueSessions
-            : data.leagueSessions
-            ? JSON.parse(data.leagueSessions)
-            : [];
-          setLeagueSessions(rawLeague.length > 0 ? rawLeague : createDefaultLeagueSessions());
-
-          const rawTourney = Array.isArray(data.tourneySessions)
-            ? data.tourneySessions
-            : data.tourneySessions
-            ? JSON.parse(data.tourneySessions)
-            : [];
-          const normalizedTourney = deserializeTourneySessionsFromFirestore(rawTourney);
-          setTourneySessions(
-            normalizedTourney.length > 0 ? normalizedTourney : createDefaultTourneySessions(t)
-          );
-
-          setRankingSystem(data.rankingSystem || 'points');
-
-          const rawTpl = Array.isArray(data.savedTemplates)
-            ? data.savedTemplates
-            : data.savedTemplates
-            ? JSON.parse(data.savedTemplates)
-            : [];
-          setSavedTemplates(rawTpl);
-        }
-      } catch (err) {
-        console.warn('Active tournament server sync fallback:', err?.message || err);
-      }
-    },
-    [t]
-  );
-
-// 4-B. 최초 접속·인증 완료·탭 복귀(pageshow/visibilitychange/online)·재접속 시 최신 서버 정보 자동 반영 (중복 호출 방지 디바운스 포함)
-  const lastSyncTimeRef = useRef(0);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    const runFreshSync = async (force = false) => {
-      if (cancelled) return;
-      const now = Date.now();
-      if (!force && now - lastSyncTimeRef.current < 3000) return;
-      lastSyncTimeRef.current = now;
-
-      await syncGlobalPlayersFromServer();
-      if (!cancelled && activeTourneyId) {
-        await syncActiveTourneyFromServer(activeTourneyId);
-      }
-    };
-
-    runFreshSync(true);
-    if (typeof auth.authStateReady === 'function') {
-      auth
-        .authStateReady()
-        .then(() => {
-          if (!cancelled) runFreshSync(true);
-        })
-        .catch(() => {});
-    }
-
-    const handleVisibilityChange = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        runFreshSync(false);
-      }
-    };
-    const handlePageShow = () => {
-      runFreshSync(false);
-    };
-    const handleOnline = () => {
-      runFreshSync(true);
-    };
-
-    if (Platform.OS === 'web' && typeof window !== 'undefined') {
-      window.addEventListener('pageshow', handlePageShow);
-      window.addEventListener('online', handleOnline);
-      if (typeof document !== 'undefined') {
-        document.addEventListener('visibilitychange', handleVisibilityChange);
-      }
-    }
-
-    const appStateSub = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active') {
-        runFreshSync(false);
-      }
-    });
-
-    return () => {
-      cancelled = true;
-      if (Platform.OS === 'web' && typeof window !== 'undefined') {
-        window.removeEventListener('pageshow', handlePageShow);
-        window.removeEventListener('online', handleOnline);
-        if (typeof document !== 'undefined') {
-          document.removeEventListener('visibilitychange', handleVisibilityChange);
-        }
-      }
-      if (appStateSub && typeof appStateSub.remove === 'function') {
-        appStateSub.remove();
-      }
-    };
-  }, [user?.uid, activeTourneyId, syncGlobalPlayersFromServer, syncActiveTourneyFromServer]);
-
-  // 4-C. 선택된 대회 데이터 실시간 구독 (onSnapshot)
+  // 4. 선택된 대회 데이터 실시간 구독 (onSnapshot)
   useEffect(() => {
     if (!activeTourneyId) {
       setTourneyName('');
@@ -1379,7 +1233,6 @@ export default function App() {
       setGlobalPlayers(sorted);
       if (!isAdmin) return;
       try {
-        await enableNetwork(db).catch(() => {});
         await setDoc(
           doc(db, 'global', 'playerDB'),
           {
@@ -1554,10 +1407,9 @@ export default function App() {
   };
 
   const handleOpenGlobalPlayerDb = useCallback(() => {
-    syncGlobalPlayersFromServer();
     setShowGlobalManual(false);
     setShowGlobalPlayerDb(true);
-  }, [syncGlobalPlayersFromServer]);
+  }, []);
 
   const RootWrapper = Platform.OS === 'web' ? View : KeyboardAvoidingView;
   const rootWrapperProps =
@@ -1593,7 +1445,7 @@ export default function App() {
               tourneyName,
               globalPlayers,
               updatePlayers: updateGlobalPlayers,
-              refreshGlobalPlayers: syncGlobalPlayersFromServer,
+              refreshGlobalPlayers: () => {},
               leagueSessions,
               updateLeagueSessions: (sessions) => {
                 setLeagueSessions(sessions);
@@ -1894,6 +1746,7 @@ export default function App() {
 
 
 
+
 // Part 5. 로비 화면 — 다중 대회 선택 및 최고 관리자 권한 관리
 // 주요 내용: 진행 중인 대회 목록 실시간 조회 및 최초·재접속 시 서버 강제 최신화, 새 대회 개설/삭제(최고 관리자 전용), 공용 선수 DB 바로가기 버튼(운영자/최고관리자 전용), 최고 관리자 전용 운영자·진행자 ID 즉시 발급 및 기존 가입자 권한 지정/해제/삭제 전용 화면(showAdminManage).
 
@@ -1919,82 +1772,27 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
   const [newOpRole, setNewOpRole] = useState('admin'); // 'admin' | 'scorer'
   const [opCreating, setOpCreating] = useState(false);
 
-  // 서버 직통 최신 대회 목록 강제 동기화 함수
-  const syncTournamentsFromServer = useCallback(async () => {
-    try {
-      await enableNetwork(db).catch(() => {});
-      const snapshot = await getDocsFromServer(collection(db, 'tournaments'));
-      const list = [];
-      snapshot.forEach((docSnap) => {
-        list.push({ id: docSnap.id, ...docSnap.data() });
-      });
-      list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-      setTournaments(list);
-    } catch (err) {
-      console.warn('Tournaments server sync fallback:', err?.message || err);
-    }
-  }, []);
-
-  // 실시간 진행 중 대회 목록 구독 및 최초·재접속 시 서버 최신화
+  // 실시간 진행 중 대회 목록 단일 구독 (중복 getDocsFromServer/enableNetwork 충돌 방지)
   useEffect(() => {
-    const unsub = onSnapshot(collection(db, 'tournaments'), (snapshot) => {
-      const list = [];
-      snapshot.forEach((docSnap) => {
-        list.push({ id: docSnap.id, ...docSnap.data() });
-      });
-      list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-      setTournaments(list);
-    });
-
-    syncTournamentsFromServer();
-    if (typeof auth.authStateReady === 'function') {
-      auth
-        .authStateReady()
-        .then(() => syncTournamentsFromServer())
-        .catch(() => {});
-    }
-
-    const handleVisibility = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        syncTournamentsFromServer();
+    const unsub = onSnapshot(
+      collection(db, 'tournaments'),
+      (snapshot) => {
+        const list = [];
+        snapshot.forEach((docSnap) => {
+          list.push({ id: docSnap.id, ...docSnap.data() });
+        });
+        list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        setTournaments(list);
+      },
+      (error) => {
+        console.warn('Tournaments snapshot error:', error?.message || error);
       }
-    };
-    const handleRevisit = () => {
-      syncTournamentsFromServer();
-    };
+    );
 
-    if (Platform.OS === 'web' && typeof window !== 'undefined') {
-      window.addEventListener('pageshow', handleRevisit);
-      window.addEventListener('focus', handleRevisit);
-      window.addEventListener('online', handleRevisit);
-      if (typeof document !== 'undefined') {
-        document.addEventListener('visibilitychange', handleVisibility);
-      }
-    }
+    return () => unsub();
+  }, [user?.uid]);
 
-    const appStateSub = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active') {
-        syncTournamentsFromServer();
-      }
-    });
-
-    return () => {
-      unsub();
-      if (Platform.OS === 'web' && typeof window !== 'undefined') {
-        window.removeEventListener('pageshow', handleRevisit);
-        window.removeEventListener('focus', handleRevisit);
-        window.removeEventListener('online', handleRevisit);
-        if (typeof document !== 'undefined') {
-          document.removeEventListener('visibilitychange', handleVisibility);
-        }
-      }
-      if (appStateSub && typeof appStateSub.remove === 'function') {
-        appStateSub.remove();
-      }
-    };
-  }, [user?.uid, syncTournamentsFromServer]);
-
-  // 최고 관리자 권한 관리 화면 열릴 때 전체 사용자/운영자/진행자 목록 서버 동기화 + 실시간 구독
+  // 최고 관리자 권한 관리 화면 열릴 때 전체 사용자/운영자/진행자 목록 실시간 구독
   useEffect(() => {
     if (!isSuperAdmin || !showAdminManage) return;
 
@@ -2003,23 +1801,19 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
       return [...list].sort((a, b) => (order[a.role] ?? 4) - (order[b.role] ?? 4));
     };
 
-    getDocsFromServer(collection(db, 'userRoles'))
-      .then((snap) => {
+    const unsub = onSnapshot(
+      collection(db, 'userRoles'),
+      (snapshot) => {
         const list = [];
-        snap.forEach((docSnap) => {
+        snapshot.forEach((docSnap) => {
           list.push({ id: docSnap.id, ...docSnap.data() });
         });
         setUserRolesList(sortRoles(list));
-      })
-      .catch(() => {});
-
-    const unsub = onSnapshot(collection(db, 'userRoles'), (snapshot) => {
-      const list = [];
-      snapshot.forEach((docSnap) => {
-        list.push({ id: docSnap.id, ...docSnap.data() });
-      });
-      setUserRolesList(sortRoles(list));
-    });
+      },
+      (error) => {
+        console.warn('userRoles snapshot error:', error?.message || error);
+      }
+    );
 
     return () => unsub();
   }, [isSuperAdmin, showAdminManage]);
@@ -2033,7 +1827,6 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
     }
     setCreatingTourney(true);
     try {
-      await enableNetwork(db).catch(() => {});
       const now = Date.now();
       const payload = {
         name: trimmed,
@@ -2050,7 +1843,6 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
         if (prev.some((item) => item.id === docRef.id)) return prev;
         return [{ id: docRef.id, ...payload }, ...prev];
       });
-      await syncTournamentsFromServer();
       showNotice('개설 완료', `'${trimmed}' 대회가 개설되었습니다.`);
     } catch (e) {
       console.error('Create tournament error:', e);
@@ -2060,29 +1852,33 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
     }
   };
 
-const handleDeleteTournament = (item) => {
-    if (!isSuperAdmin) return;
+  const handleDeleteTournament = (item) => {
+    if (!isSuperAdmin || !item?.id) return;
     const doDelete = async () => {
       try {
+        // 하위 brackets 서브컬렉션 먼저 정리
+        const bracketsSnap = await getDocs(collection(db, 'tournaments', item.id, 'brackets')).catch(() => null);
+        if (bracketsSnap && !bracketsSnap.empty) {
+          await Promise.allSettled(
+            bracketsSnap.docs.map((bDoc) => deleteDoc(doc(db, 'tournaments', item.id, 'brackets', bDoc.id)))
+          );
+        }
+
         await deleteDoc(doc(db, 'tournaments', item.id));
         setTournaments((prev) => prev.filter((tItem) => tItem.id !== item.id));
-
-        // 하위 brackets 서브컬렉션 비동기 정리
-        getDocs(collection(db, 'tournaments', item.id, 'brackets'))
-          .then((bracketsSnap) => {
-            if (bracketsSnap && !bracketsSnap.empty) {
-              bracketsSnap.docs.forEach((bDoc) => {
-                deleteDoc(doc(db, 'tournaments', item.id, 'brackets', bDoc.id)).catch(() => {});
-              });
-            }
-          })
-          .catch(() => {});
+        setActiveTourneyId((prevId) => (prevId === item.id ? null : prevId));
       } catch (e) {
-        showNotice('오류', '대회 삭제에 실패했습니다.');
+        console.error('Delete tournament error:', e);
+        showNotice('삭제 오류', e?.message || '대회 삭제에 실패했습니다.');
       }
     };
+
     if (Platform.OS === 'web') {
-      if (window.confirm(`'${item.name}' 대회를 정말 삭제하시겠습니까?\n(모든 경기 기록이 영구 삭제되며, 공용 선수 DB는 유지됩니다.)`)) {
+      if (
+        window.confirm(
+          `'${item.name}' 대회를 정말 삭제하시겠습니까?\n(모든 경기 기록이 영구 삭제되며, 공용 선수 DB는 유지됩니다.)`
+        )
+      ) {
         doDelete();
       }
     } else {
@@ -2092,7 +1888,6 @@ const handleDeleteTournament = (item) => {
       ]);
     }
   };
-
 
   // 최고 관리자: 새 운영자 또는 진행자 계정 즉시 생성 및 권한 부여
   const handleCreateOperatorAccount = async () => {
@@ -2183,14 +1978,14 @@ const handleDeleteTournament = (item) => {
     }
   };
 
-  // 최고 관리자 전용: 운영자·진행자 관리 전체 화면 (웹 모달 이슈 없이 즉시 전환)
+  // 최고 관리자 전용: 운영자·진행자 관리 전체 화면
   if (isSuperAdmin && showAdminManage) {
     return (
       <View style={styles.screenContainer}>
         <View style={styles.header}>
-          <TouchableOpacity onPress={() => setShowAdminManage(false)}>
+          <Pressable onPress={() => setShowAdminManage(false)} style={{ paddingVertical: 4, paddingRight: 8 }}>
             <Text style={styles.backBtn}>{t('backToTournaments')}</Text>
-          </TouchableOpacity>
+          </Pressable>
           <Text style={[styles.headerTitle, { color: '#D93025', flexShrink: 1 }]} numberOfLines={1}>
             👑 운영자 · 진행자 계정 및 권한 관리
           </Text>
@@ -2518,37 +2313,39 @@ const handleDeleteTournament = (item) => {
           </View>
           <View style={{ flexDirection: 'row', gap: 8 }}>
             {isSuperAdmin && (
-              <TouchableOpacity
+              <Pressable
                 onPress={() => setShowAdminManage(true)}
-                style={{
+                style={({ pressed }) => ({
                   backgroundColor: '#D93025',
                   paddingVertical: 7,
                   paddingHorizontal: 12,
-                  borderRadius: 8
-                }}
+                  borderRadius: 8,
+                  opacity: pressed ? 0.8 : 1
+                })}
               >
                 <Text style={{ color: '#fff', fontSize: 12, fontWeight: 'bold' }}>👑 운영자·진행자 관리</Text>
-              </TouchableOpacity>
+              </Pressable>
             )}
-            <TouchableOpacity
+            <Pressable
               onPress={openManual}
-              style={{
+              style={({ pressed }) => ({
                 backgroundColor: '#f1f3f4',
                 paddingVertical: 7,
                 paddingHorizontal: 12,
-                borderRadius: 8
-              }}
+                borderRadius: 8,
+                opacity: pressed ? 0.8 : 1
+              })}
             >
               <Text style={{ color: '#333', fontSize: 12, fontWeight: 'bold' }}>📖 사용법</Text>
-            </TouchableOpacity>
+            </Pressable>
           </View>
         </View>
 
         {/* 운영자/최고관리자 전용: 전체 대회 공용 선수 관리 DB 바로가기 */}
         {isAdmin && (
-          <TouchableOpacity
+          <Pressable
             onPress={openGlobalPlayerDb}
-            style={{
+            style={({ pressed }) => ({
               backgroundColor: '#1A73E8',
               padding: 16,
               borderRadius: 14,
@@ -2556,8 +2353,9 @@ const handleDeleteTournament = (item) => {
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'space-between',
-              elevation: 2
-            }}
+              elevation: 2,
+              opacity: pressed ? 0.85 : 1
+            })}
           >
             <View style={{ flex: 1 }}>
               <Text style={{ fontSize: 16, fontWeight: 'bold', color: '#fff', marginBottom: 4 }}>
@@ -2568,7 +2366,7 @@ const handleDeleteTournament = (item) => {
               </Text>
             </View>
             <Text style={{ fontSize: 18, color: '#fff', fontWeight: 'bold', marginLeft: 10 }}>관리 →</Text>
-          </TouchableOpacity>
+          </Pressable>
         )}
 
         {/* 최고 관리자 전용: 새 대회 생성 카드 */}
@@ -2596,13 +2394,16 @@ const handleDeleteTournament = (item) => {
                 onSubmitEditing={handleCreateTournament}
                 maxLength={40}
               />
-              <TouchableOpacity
-                style={[styles.addBtn, { backgroundColor: '#1A73E8', paddingHorizontal: 18 }]}
+              <Pressable
+                style={({ pressed }) => [
+                  styles.addBtn,
+                  { backgroundColor: '#1A73E8', paddingHorizontal: 18, opacity: pressed || creatingTourney ? 0.7 : 1 }
+                ]}
                 disabled={creatingTourney}
                 onPress={handleCreateTournament}
               >
                 <Text style={styles.addBtnText}>{creatingTourney ? '...' : '개설'}</Text>
-              </TouchableOpacity>
+              </Pressable>
             </View>
           </View>
         )}
@@ -2649,8 +2450,8 @@ const handleDeleteTournament = (item) => {
                   elevation: 2
                 }}
               >
-                <TouchableOpacity
-                  style={{ flex: 1, padding: 18 }}
+                <Pressable
+                  style={({ pressed }) => ({ flex: 1, padding: 18, opacity: pressed ? 0.75 : 1 })}
                   onPress={() => setActiveTourneyId(item.id)}
                 >
                   <Text style={{ fontSize: 17, fontWeight: 'bold', color: '#222', marginBottom: 6 }}>
@@ -2659,20 +2460,21 @@ const handleDeleteTournament = (item) => {
                   <Text style={{ fontSize: 12, color: '#666' }}>
                     공용 선수 DB {globalPlayers.length}명 연동 · 리그 {leagueCount}개 조 운영 중
                   </Text>
-                </TouchableOpacity>
+                </Pressable>
                 {isSuperAdmin && (
-                  <TouchableOpacity
+                  <Pressable
                     onPress={() => handleDeleteTournament(item)}
-                    style={{
+                    style={({ pressed }) => ({
                       paddingHorizontal: 16,
                       paddingVertical: 22,
                       backgroundColor: '#fff5f5',
                       borderLeftWidth: 1,
-                      borderColor: '#eee'
-                    }}
+                      borderColor: '#eee',
+                      opacity: pressed ? 0.7 : 1
+                    })}
                   >
                     <Text style={{ color: '#EA4335', fontWeight: 'bold', fontSize: 13 }}>삭제</Text>
-                  </TouchableOpacity>
+                  </Pressable>
                 )}
               </View>
             );
@@ -3017,20 +2819,13 @@ function PlayerManagerScreen({ setScreen, backLabel }) {
   const {
     globalPlayers,
     updatePlayers,
-    refreshGlobalPlayers,
     leagueSessions,
     updateLeagueSessions,
     tourneySessions,
     updateTourneySessions
   } = useContext(TournamentContext);
 
-  useEffect(() => {
-    if (typeof refreshGlobalPlayers === 'function') {
-      refreshGlobalPlayers();
-    }
-  }, [refreshGlobalPlayers]);
-
-  const [selectedClub, setSelectedClub] = useState('ALL');
+   const [selectedClub, setSelectedClub] = useState('ALL');
   const [customClubTabs, setCustomClubTabs] = useState([]);
   const [newPlayerName, setNewPlayerName] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
