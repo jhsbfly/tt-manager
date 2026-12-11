@@ -1,4 +1,4 @@
-// Part 1. 임포트 및 Firebase 초기 설정 - 주요 내용: React Native / Expo 핵심 모듈 임포트, 최고 관리자 이메일(SUPER_ADMIN_EMAIL) 상수, 최고 관리자 로그인 세션을 유지한 채 새 운영자 계정을 생성하기 위한 보조 Firebase 인스턴스(secondaryAuth).
+// Part 1. 임포트 및 Firebase 초기 설정 - 주요 내용: React Native / Expo 핵심 모듈 임포트, 웹/모바일 공용 알림 헬퍼(showNotice), 최고 관리자 이메일(SUPER_ADMIN_EMAIL) 상수, 최고 관리자 로그인 세션을 유지한 채 새 운영자 계정을 생성하기 위한 보조 Firebase 인스턴스(secondaryAuth).
 
 import React, { useState, useEffect, useMemo, useCallback, useRef, createContext, useContext } from 'react';
 import {
@@ -49,6 +49,18 @@ import {
 // ⭐️ 최고 관리자 이메일 설정 (해당 이메일로 로그인 시 대회 생성/삭제 및 운영자 권한 관리 가능)
 const SUPER_ADMIN_EMAIL = 'jhsbfly@naver.com';
 
+// 웹(window.alert) 및 모바일(Alert.alert) 모두에서 확실히 표시되는 공용 알림 헬퍼
+function showNotice(title, message) {
+  const fullText = message ? `${title}\n\n${message}` : String(title || '');
+  if (Platform.OS === 'web') {
+    if (typeof window !== 'undefined' && typeof window.alert === 'function') {
+      window.alert(fullText);
+    }
+  } else {
+    Alert.alert(title, message);
+  }
+}
+
 // 최고 관리자가 로그인 상태를 유지한 채 새 운영자 계정을 발급할 수 있도록 보조 Auth 인스턴스 구성
 const secondaryApp =
   getApps().find((a) => a.name === 'SecondaryAdminCreator') ||
@@ -56,6 +68,8 @@ const secondaryApp =
 const secondaryAuth = getAuth(secondaryApp);
 
 // Part 1. 임포트 및 Firebase 초기 설정 끝부분
+
+
 
 
 
@@ -876,8 +890,7 @@ const TournamentContext = createContext();
 
 
 // Part 4. 루트 App 컴포넌트 — 인증·DB 실시간 동기화 및 로그인/가입 모달
-// 주요 내용: 웹 브라우저 스크롤·인쇄(@media print) CSS 주입 및 과거 캐시/서비스워커 정리  최초 접속·재접속 시 Firestore 서버 강제 최신 동기화(getDocFromServer, enableNetwork)  Firebase Auth 상태 및 userRoles, global/playerDB, 선택된 tournaments/{id} 실시간 구독(onSnapshot)  운영자 로그인 모달(isLoginModal) 및 신규 운영자 계정 신청 화면(isSignupScreen)
-
+// 주요 내용: 웹 브라우저 스크롤·인쇄(@media print) CSS 주입 및 과거 캐시/서비스워커 정리, 최초 접속·재접속 시 Firestore 서버 강제 최신 동기화(getDocFromServer, enableNetwork), Firebase Auth 상태 및 userRoles, global/playerDB, 선택된 tournaments/{id} 실시간 구독(onSnapshot), 운영자 로그인 모달(isLoginModal) 및 신규 운영자 계정 신청 화면(isSignupScreen).
 
 function createDefaultLeagueSessions() {
   return [{ id: 'g1', name: '1조', players: [], matches: [], tieBreakers: {} }];
@@ -989,39 +1002,41 @@ export default function App() {
 
   // 1. 웹 브라우저 인쇄·스크롤 최적화 및 과거 서비스워커/캐시 스토리지 정리
   useEffect(() => {
-    if (Platform.OS === 'web') {
-      const style = document.createElement('style');
-      style.innerHTML = `
-        html, body {
-          width: 100%;
-          height: 100%;
-          margin: 0;
-          padding: 0;
-          overflow: hidden !important;
-        }
-        #root {
-          position: absolute;
-          top: 0;
-          left: 0;
-          right: 0;
-          bottom: 0;
-          display: flex;
-          flex-direction: column;
-          overflow: hidden !important;
-        }
-        input, textarea {
-          user-select: auto !important;
-          pointer-events: auto !important;
-        }
-        @media print {
-          html, body, #root { position: static; height: auto !important; overflow: visible !important; display: block; }
-          div { overflow: visible !important; }
-          ::-webkit-scrollbar { display: none; }
-        }
-      `;
-      document.head.appendChild(style);
+    if (Platform.OS === 'web' && typeof document !== 'undefined') {
+      if (!document.getElementById('tt-manager-web-style')) {
+        const style = document.createElement('style');
+        style.id = 'tt-manager-web-style';
+        style.innerHTML = `
+          html, body {
+            width: 100%;
+            height: 100%;
+            margin: 0;
+            padding: 0;
+            overflow: hidden !important;
+          }
+          #root {
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden !important;
+          }
+          input, textarea {
+            user-select: auto !important;
+            pointer-events: auto !important;
+          }
+          @media print {
+            html, body, #root { position: static; height: auto !important; overflow: visible !important; display: block; }
+            div { overflow: visible !important; }
+            ::-webkit-scrollbar { display: none; }
+          }
+        `;
+        document.head.appendChild(style);
+      }
 
-      // 과거 배포된 서비스 워커 및 브라우저 Cache Storage에 남은 정적/이전 자료 정리
       if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
         navigator.serviceWorker
           .getRegistrations()
@@ -1142,7 +1157,6 @@ export default function App() {
       doc(db, 'global', 'playerDB'),
       { includeMetadataChanges: true },
       (docSnap) => {
-        // 최초 서버 응답 전에 로컬 캐시가 비어있는 상태로 먼저 반환되는 경우 무시하여 빈 화면 깜빡임 및 오판 방지
         if (docSnap.metadata?.fromCache && !hasServerSyncedGlobalRef.current && !docSnap.exists()) {
           return;
         }
@@ -1227,7 +1241,6 @@ export default function App() {
       }
     };
 
-    // 1) 마운트 즉시 실행 + Firebase Auth 복원 완료 직후 재실행
     runFreshSync();
     if (typeof auth.authStateReady === 'function') {
       auth
@@ -1238,7 +1251,6 @@ export default function App() {
         .catch(() => {});
     }
 
-    // 2) 브라우저 재접속 / BFCache 복원 / 탭 전환 / 네트워크 재연결 감지
     const handleVisibilityChange = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
         runFreshSync();
@@ -1263,7 +1275,6 @@ export default function App() {
       }
     }
 
-    // 3) 모바일 앱 포그라운드 복귀 감지
     const appStateSub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
         runFreshSync();
@@ -1304,7 +1315,6 @@ export default function App() {
           const data = docSnap.data();
           setTourneyName(data.name || '');
 
-          // 서버 확인 완료 후 공용 DB(global/playerDB)가 실제로 없을 때만 기존 대회 선수 명단을 1회 이관
           if (hasServerSyncedGlobalRef.current && globalDbExists === false && isAdmin && data.players) {
             const legacyPlayers = Array.isArray(data.players)
               ? data.players
@@ -1365,6 +1375,7 @@ export default function App() {
       setGlobalPlayers(sorted);
       if (!isAdmin) return;
       try {
+        await enableNetwork(db).catch(() => {});
         await setDoc(
           doc(db, 'global', 'playerDB'),
           {
@@ -1377,7 +1388,7 @@ export default function App() {
         setGlobalDbExists(true);
       } catch (e) {
         console.error('Firestore global playerDB update error:', e);
-        Alert.alert('오류', '공용 선수 DB 저장에 실패했습니다.');
+        showNotice('오류', '공용 선수 DB 저장에 실패했습니다.');
       }
     },
     [isAdmin]
@@ -1411,7 +1422,6 @@ export default function App() {
       if (!canScore || !activeTourneyId || !sessionId || !matchId) return;
       const completed = s1 !== '' || s2 !== '';
 
-      // 로컬 상태 즉시 반영 (해당 sessionId 및 matchId만 갱신)
       setLeagueSessions((prev) =>
         prev.map((session) => {
           if (session.id !== sessionId) return session;
@@ -1424,7 +1434,6 @@ export default function App() {
         })
       );
 
-      // Firestore 트랜잭션으로 저장 직전 최신 스냅샷 기준 해당 match.id만 병합 업데이트
       try {
         const tourneyRef = doc(db, 'tournaments', activeTourneyId);
         await runTransaction(db, async (transaction) => {
@@ -1520,7 +1529,7 @@ export default function App() {
       setSignupEmail('');
       setSignupPw('');
       setIsSignupScreen(false);
-      Alert.alert(
+      showNotice(
         '신청 완료',
         isSuper
           ? `${trimmedName}님, 최고 관리자 계정으로 등록되었습니다.`
@@ -1539,6 +1548,18 @@ export default function App() {
       setShowGlobalPlayerDb(false);
     } catch (e) {}
   };
+
+  const handleOpenGlobalPlayerDb = useCallback(() => {
+    syncGlobalPlayersFromServer();
+    setShowGlobalManual(false);
+    setShowGlobalPlayerDb(true);
+  }, [syncGlobalPlayersFromServer]);
+
+  const RootWrapper = Platform.OS === 'web' ? View : KeyboardAvoidingView;
+  const rootWrapperProps =
+    Platform.OS === 'web'
+      ? { style: styles.container }
+      : { style: styles.container, behavior: Platform.OS === 'ios' ? 'padding' : undefined };
 
   return (
     <SafeAreaProvider>
@@ -1593,262 +1614,267 @@ export default function App() {
             }}
           >
             <SafeAreaView style={styles.safeArea}>
-              <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+              <RootWrapper {...rootWrapperProps}>
                 {showGlobalManual ? (
                   <ManualScreen setScreen={() => setShowGlobalManual(false)} />
                 ) : showGlobalPlayerDb && isAdmin ? (
-                  <PlayerManagerScreen setScreen={() => setShowGlobalPlayerDb(false)} />
+                  <PlayerManagerScreen
+                    setScreen={() => setShowGlobalPlayerDb(false)}
+                    backLabel={t('backToTournaments')}
+                  />
                 ) : !activeTourneyId ? (
                   <TournamentSelectScreen
                     openManual={() => setShowGlobalManual(true)}
-                    openGlobalPlayerDb={() => setShowGlobalPlayerDb(true)}
+                    openGlobalPlayerDb={handleOpenGlobalPlayerDb}
                   />
                 ) : (
                   <MainAppRouter />
                 )}
-              </KeyboardAvoidingView>
+              </RootWrapper>
 
-              {/* 🔐 운영자·진행자 로그인 모달 (로그인 전용) */}
-              <Modal visible={isLoginModal} transparent animationType="fade">
-                <View style={styles.modalBg}>
-                  <View style={[styles.modalBox, { padding: 25 }]}>
-                    <Text style={[styles.sectionTitle, { fontSize: 18, marginBottom: 8 }]}>🔐 운영자 · 진행자 로그인</Text>
-                    <Text style={{ fontSize: 12, color: '#666', marginBottom: 18, lineHeight: 18 }}>
-                      일반 관전자는 로그인 없이 대회를 선택해 바로 관람할 수 있습니다. 최고 관리자, 운영자, 진행자만 로그인하세요.
-                    </Text>
-
-                    <TextInput
-                      style={[
-                        styles.input,
-                        {
-                          flex: 0,
-                          width: '100%',
-                          marginBottom: 12,
-                          backgroundColor: '#f9f9f9',
-                          borderRadius: 8,
-                          paddingHorizontal: 12
-                        }
-                      ]}
-                      placeholder="이메일 주소"
-                      placeholderTextColor="#999"
-                      keyboardType="email-address"
-                      autoCapitalize="none"
-                      value={loginEmail}
-                      onChangeText={setLoginEmail}
-                    />
-                    <TextInput
-                      style={[
-                        styles.input,
-                        {
-                          flex: 0,
-                          width: '100%',
-                          marginBottom: 15,
-                          backgroundColor: '#f9f9f9',
-                          borderRadius: 8,
-                          paddingHorizontal: 12
-                        }
-                      ]}
-                      placeholder="비밀번호 (6자 이상)"
-                      placeholderTextColor="#999"
-                      secureTextEntry
-                      value={loginPw}
-                      onChangeText={setLoginPw}
-                    />
-
-                    {authError ? (
-                      <Text style={{ color: '#EA4335', fontSize: 12, marginBottom: 12 }}>{authError}</Text>
-                    ) : null}
-
-                    <TouchableOpacity
-                      style={[styles.genBtn, { backgroundColor: '#1A73E8', marginBottom: 14 }]}
-                      disabled={authBusy}
-                      onPress={handleLogin}
-                    >
-                      <Text style={styles.genBtnText}>로그인</Text>
-                    </TouchableOpacity>
-
-                    <View style={{ borderTopWidth: 1, borderColor: '#eee', paddingTop: 14, marginBottom: 10 }}>
-                      <Text style={{ fontSize: 12, color: '#777', textAlign: 'center', marginBottom: 8 }}>
-                        운영자·진행자 계정이 없으신가요?
+              {/* 🔐 운영자·진행자 로그인 모달 (로그인 전용 - 열릴 때만 마운트) */}
+              {isLoginModal && (
+                <Modal visible={true} transparent animationType="none" onRequestClose={() => setIsLoginModal(false)}>
+                  <View style={styles.modalBg}>
+                    <View style={[styles.modalBox, { padding: 25 }]}>
+                      <Text style={[styles.sectionTitle, { fontSize: 18, marginBottom: 8 }]}>🔐 운영자 · 진행자 로그인</Text>
+                      <Text style={{ fontSize: 12, color: '#666', marginBottom: 18, lineHeight: 18 }}>
+                        일반 관전자는 로그인 없이 대회를 선택해 바로 관람할 수 있습니다. 최고 관리자, 운영자, 진행자만 로그인하세요.
                       </Text>
-                      <TouchableOpacity
-                        style={[styles.genBtn, { backgroundColor: '#34A853' }]}
-                        disabled={authBusy}
-                        onPress={openSignupScreen}
-                      >
-                        <Text style={styles.genBtnText}>신규 계정 등록(권한 신청)</Text>
-                      </TouchableOpacity>
-                    </View>
 
-                    <TouchableOpacity
-                      style={{ backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                      onPress={() => setIsLoginModal(false)}
-                    >
-                      <Text style={{ fontWeight: 'bold', color: '#333' }}>취소</Text>
-                    </TouchableOpacity>
-                  </View>
-                </View>
-              </Modal>
-
-              {/* 📝 신규 계정 등록(권한 신청) 전용 화면 */}
-              <Modal visible={isSignupScreen} transparent={false} animationType="slide">
-                <SafeAreaView style={styles.safeArea}>
-                  <KeyboardAvoidingView
-                    style={styles.screenContainer}
-                    behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-                  >
-                    <View style={styles.header}>
-                      <TouchableOpacity
-                        onPress={() => {
-                          setIsSignupScreen(false);
-                          setIsLoginModal(true);
-                        }}
-                      >
-                        <Text style={styles.backBtn}>← 로그인</Text>
-                      </TouchableOpacity>
-                      <Text style={styles.headerTitle}>신규 계정 등록(권한 신청)</Text>
-                      <TouchableOpacity onPress={() => setIsSignupScreen(false)}>
-                        <Text style={[styles.backBtn, { color: '#666' }]}>닫기</Text>
-                      </TouchableOpacity>
-                    </View>
-
-                    <ScrollView
-                      contentContainerStyle={{
-                        flexGrow: 1,
-                        justifyContent: 'center',
-                        alignItems: 'center',
-                        padding: 20,
-                        paddingBottom: 60
-                      }}
-                      keyboardShouldPersistTaps="handled"
-                    >
-                      <View
-                        style={{
-                          width: '100%',
-                          maxWidth: 460,
-                          backgroundColor: '#fff',
-                          padding: 25,
-                          borderRadius: 16,
-                          borderWidth: 1,
-                          borderColor: '#e0e0e0',
-                          elevation: 3
-                        }}
-                      >
-                        <Text style={{ fontSize: 36, textAlign: 'center', marginBottom: 10 }}>📝</Text>
-                        <Text style={[styles.sectionTitle, { fontSize: 19, textAlign: 'center', marginBottom: 8 }]}>
-                          신규 계정 등록(권한 신청)
-                        </Text>
-                        <Text
-                          style={{
-                            fontSize: 13,
-                            color: '#666',
-                            textAlign: 'center',
-                            lineHeight: 20,
-                            marginBottom: 22
-                          }}
-                        >
-                          이름, 이메일, 비밀번호를 입력하여 계정을 신청하세요.{'\n'}
-                          등록 후 최고 관리자가 승인하면 운영자 또는 진행자 권한이 부여됩니다.
-                        </Text>
-
-                        <Text style={styles.fieldLabel}>이름</Text>
-                        <TextInput
-                          style={[
-                            styles.input,
-                            {
-                              flex: 0,
-                              width: '100%',
-                              marginBottom: 14,
-                              backgroundColor: '#f9f9f9',
-                              borderRadius: 8,
-                              paddingHorizontal: 12
-                            }
-                          ]}
-                          placeholder="이름을 입력하세요 (예: 홍길동)"
-                          placeholderTextColor="#999"
-                          value={signupName}
-                          onChangeText={setSignupName}
-                          maxLength={20}
-                        />
-
-                        <Text style={styles.fieldLabel}>이메일</Text>
-                        <TextInput
-                          style={[
-                            styles.input,
-                            {
-                              flex: 0,
-                              width: '100%',
-                              marginBottom: 14,
-                              backgroundColor: '#f9f9f9',
-                              borderRadius: 8,
-                              paddingHorizontal: 12
-                            }
-                          ]}
-                          placeholder="이메일 주소를 입력하세요"
-                          placeholderTextColor="#999"
-                          keyboardType="email-address"
-                          autoCapitalize="none"
-                          value={signupEmail}
-                          onChangeText={setSignupEmail}
-                        />
-
-                        <Text style={styles.fieldLabel}>비밀번호</Text>
-                        <TextInput
-                          style={[
-                            styles.input,
-                            {
-                              flex: 0,
-                              width: '100%',
-                              marginBottom: 18,
-                              backgroundColor: '#f9f9f9',
-                              borderRadius: 8,
-                              paddingHorizontal: 12
-                            }
-                          ]}
-                          placeholder="비밀번호를 입력하세요 (6자 이상)"
-                          placeholderTextColor="#999"
-                          secureTextEntry
-                          value={signupPw}
-                          onChangeText={setSignupPw}
-                        />
-
-                        {signupError ? (
-                          <Text style={{ color: '#EA4335', fontSize: 13, marginBottom: 14 }}>{signupError}</Text>
-                        ) : null}
-
-                        <TouchableOpacity
-                          style={[styles.genBtn, { backgroundColor: '#34A853', marginBottom: 12 }]}
-                          disabled={signupBusy}
-                          onPress={handleSignup}
-                        >
-                          <Text style={styles.genBtnText}>
-                            {signupBusy ? '신청 처리 중...' : '신규 계정 등록 신청'}
-                          </Text>
-                        </TouchableOpacity>
-
-                        <TouchableOpacity
-                          style={{
-                            backgroundColor: '#eef2f6',
-                            padding: 13,
+                      <TextInput
+                        style={[
+                          styles.input,
+                          {
+                            flex: 0,
+                            width: '100%',
+                            marginBottom: 12,
+                            backgroundColor: '#f9f9f9',
                             borderRadius: 8,
-                            alignItems: 'center',
-                            borderWidth: 1,
-                            borderColor: '#d2e3fc'
-                          }}
+                            paddingHorizontal: 12
+                          }
+                        ]}
+                        placeholder="이메일 주소"
+                        placeholderTextColor="#999"
+                        keyboardType="email-address"
+                        autoCapitalize="none"
+                        value={loginEmail}
+                        onChangeText={setLoginEmail}
+                      />
+                      <TextInput
+                        style={[
+                          styles.input,
+                          {
+                            flex: 0,
+                            width: '100%',
+                            marginBottom: 15,
+                            backgroundColor: '#f9f9f9',
+                            borderRadius: 8,
+                            paddingHorizontal: 12
+                          }
+                        ]}
+                        placeholder="비밀번호 (6자 이상)"
+                        placeholderTextColor="#999"
+                        secureTextEntry
+                        value={loginPw}
+                        onChangeText={setLoginPw}
+                        onSubmitEditing={handleLogin}
+                      />
+
+                      {authError ? (
+                        <Text style={{ color: '#EA4335', fontSize: 12, marginBottom: 12 }}>{authError}</Text>
+                      ) : null}
+
+                      <TouchableOpacity
+                        style={[styles.genBtn, { backgroundColor: '#1A73E8', marginBottom: 14 }]}
+                        disabled={authBusy}
+                        onPress={handleLogin}
+                      >
+                        <Text style={styles.genBtnText}>로그인</Text>
+                      </TouchableOpacity>
+
+                      <View style={{ borderTopWidth: 1, borderColor: '#eee', paddingTop: 14, marginBottom: 10 }}>
+                        <Text style={{ fontSize: 12, color: '#777', textAlign: 'center', marginBottom: 8 }}>
+                          운영자·진행자 계정이 없으신가요?
+                        </Text>
+                        <TouchableOpacity
+                          style={[styles.genBtn, { backgroundColor: '#34A853' }]}
+                          disabled={authBusy}
+                          onPress={openSignupScreen}
+                        >
+                          <Text style={styles.genBtnText}>신규 계정 등록(권한 신청)</Text>
+                        </TouchableOpacity>
+                      </View>
+
+                      <TouchableOpacity
+                        style={{ backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center' }}
+                        onPress={() => setIsLoginModal(false)}
+                      >
+                        <Text style={{ fontWeight: 'bold', color: '#333' }}>취소</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                </Modal>
+              )}
+
+              {/* 📝 신규 계정 등록(권한 신청) 전용 화면 (열릴 때만 마운트) */}
+              {isSignupScreen && (
+                <Modal visible={true} transparent={false} animationType="none" onRequestClose={() => setIsSignupScreen(false)}>
+                  <SafeAreaView style={styles.safeArea}>
+                    <View style={styles.screenContainer}>
+                      <View style={styles.header}>
+                        <TouchableOpacity
                           onPress={() => {
                             setIsSignupScreen(false);
                             setIsLoginModal(true);
                           }}
                         >
-                          <Text style={{ fontWeight: 'bold', color: '#1A73E8', fontSize: 14 }}>
-                            ← 로그인 화면으로 돌아가기
-                          </Text>
+                          <Text style={styles.backBtn}>← 로그인</Text>
+                        </TouchableOpacity>
+                        <Text style={styles.headerTitle}>신규 계정 등록(권한 신청)</Text>
+                        <TouchableOpacity onPress={() => setIsSignupScreen(false)}>
+                          <Text style={[styles.backBtn, { color: '#666' }]}>닫기</Text>
                         </TouchableOpacity>
                       </View>
-                    </ScrollView>
-                  </KeyboardAvoidingView>
-                </SafeAreaView>
-              </Modal>
+
+                      <ScrollView
+                        contentContainerStyle={{
+                          flexGrow: 1,
+                          justifyContent: 'center',
+                          alignItems: 'center',
+                          padding: 20,
+                          paddingBottom: 60
+                        }}
+                        keyboardShouldPersistTaps="always"
+                      >
+                        <View
+                          style={{
+                            width: '100%',
+                            maxWidth: 460,
+                            backgroundColor: '#fff',
+                            padding: 25,
+                            borderRadius: 16,
+                            borderWidth: 1,
+                            borderColor: '#e0e0e0',
+                            elevation: 3
+                          }}
+                        >
+                          <Text style={{ fontSize: 36, textAlign: 'center', marginBottom: 10 }}>📝</Text>
+                          <Text style={[styles.sectionTitle, { fontSize: 19, textAlign: 'center', marginBottom: 8 }]}>
+                            신규 계정 등록(권한 신청)
+                          </Text>
+                          <Text
+                            style={{
+                              fontSize: 13,
+                              color: '#666',
+                              textAlign: 'center',
+                              lineHeight: 20,
+                              marginBottom: 22
+                            }}
+                          >
+                            이름, 이메일, 비밀번호를 입력하여 계정을 신청하세요.{'\n'}
+                            등록 후 최고 관리자가 승인하면 운영자 또는 진행자 권한이 부여됩니다.
+                          </Text>
+
+                          <Text style={styles.fieldLabel}>이름</Text>
+                          <TextInput
+                            style={[
+                              styles.input,
+                              {
+                                flex: 0,
+                                width: '100%',
+                                marginBottom: 14,
+                                backgroundColor: '#f9f9f9',
+                                borderRadius: 8,
+                                paddingHorizontal: 12
+                              }
+                            ]}
+                            placeholder="이름을 입력하세요 (예: 홍길동)"
+                            placeholderTextColor="#999"
+                            value={signupName}
+                            onChangeText={setSignupName}
+                            maxLength={20}
+                          />
+
+                          <Text style={styles.fieldLabel}>이메일</Text>
+                          <TextInput
+                            style={[
+                              styles.input,
+                              {
+                                flex: 0,
+                                width: '100%',
+                                marginBottom: 14,
+                                backgroundColor: '#f9f9f9',
+                                borderRadius: 8,
+                                paddingHorizontal: 12
+                              }
+                            ]}
+                            placeholder="이메일 주소를 입력하세요"
+                            placeholderTextColor="#999"
+                            keyboardType="email-address"
+                            autoCapitalize="none"
+                            value={signupEmail}
+                            onChangeText={setSignupEmail}
+                          />
+
+                          <Text style={styles.fieldLabel}>비밀번호</Text>
+                          <TextInput
+                            style={[
+                              styles.input,
+                              {
+                                flex: 0,
+                                width: '100%',
+                                marginBottom: 18,
+                                backgroundColor: '#f9f9f9',
+                                borderRadius: 8,
+                                paddingHorizontal: 12
+                              }
+                            ]}
+                            placeholder="비밀번호를 입력하세요 (6자 이상)"
+                            placeholderTextColor="#999"
+                            secureTextEntry
+                            value={signupPw}
+                            onChangeText={setSignupPw}
+                          />
+
+                          {signupError ? (
+                            <Text style={{ color: '#EA4335', fontSize: 13, marginBottom: 14 }}>{signupError}</Text>
+                          ) : null}
+
+                          <TouchableOpacity
+                            style={[styles.genBtn, { backgroundColor: '#34A853', marginBottom: 12 }]}
+                            disabled={signupBusy}
+                            onPress={handleSignup}
+                          >
+                            <Text style={styles.genBtnText}>
+                              {signupBusy ? '신청 처리 중...' : '신규 계정 등록 신청'}
+                            </Text>
+                          </TouchableOpacity>
+
+                          <TouchableOpacity
+                            style={{
+                              backgroundColor: '#eef2f6',
+                              padding: 13,
+                              borderRadius: 8,
+                              alignItems: 'center',
+                              borderWidth: 1,
+                              borderColor: '#d2e3fc'
+                            }}
+                            onPress={() => {
+                              setIsSignupScreen(false);
+                              setIsLoginModal(true);
+                            }}
+                          >
+                            <Text style={{ fontWeight: 'bold', color: '#1A73E8', fontSize: 14 }}>
+                              ← 로그인 화면으로 돌아가기
+                            </Text>
+                          </TouchableOpacity>
+                        </View>
+                      </ScrollView>
+                    </View>
+                  </SafeAreaView>
+                </Modal>
+              )}
             </SafeAreaView>
           </TournamentContext.Provider>
         </AuthContext.Provider>
@@ -1856,7 +1882,6 @@ export default function App() {
     </SafeAreaProvider>
   );
 }
-
 
 // Part 4. 루트 App 컴포넌트 — 인증·DB 실시간 동기화 및 로그인/가입 모달 끝까지
 
@@ -1866,8 +1891,7 @@ export default function App() {
 
 
 // Part 5. 로비 화면 — 다중 대회 선택 및 최고 관리자 권한 관리
-// 주요 내용: 진행 중인 대회 목록 실시간 조회 및 최초·재접속 시 서버 강제 최신화, 새 대회 개설/삭제(최고 관리자 전용) 공용 선수 DB 바로가기 버튼(운영자/최고관리자 전용) 최고 관리자 전용 운영자·진행자 ID 즉시 발급 및 기존 가입자 권한 지정/해제/삭제 모달(showAdminManage)
-
+// 주요 내용: 진행 중인 대회 목록 실시간 조회 및 최초·재접속 시 서버 강제 최신화, 새 대회 개설/삭제(최고 관리자 전용), 공용 선수 DB 바로가기 버튼(운영자/최고관리자 전용), 최고 관리자 전용 운영자·진행자 ID 즉시 발급 및 기존 가입자 권한 지정/해제/삭제 전용 화면(showAdminManage).
 
 // ==========================================
 // 🚀 화면 1: 다중 대회 선택 로비 및 최고 관리자 권한 관리
@@ -1882,7 +1906,7 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
   const [newTourneyName, setNewTourneyName] = useState('');
   const [creatingTourney, setCreatingTourney] = useState(false);
 
-  // 최고 관리자 전용: 운영자·진행자 ID 권한 관리 모달 상태
+  // 최고 관리자 전용: 운영자·진행자 ID 권한 관리 화면 전환 상태
   const [showAdminManage, setShowAdminManage] = useState(false);
   const [userRolesList, setUserRolesList] = useState([]);
   const [newOpEmail, setNewOpEmail] = useState('');
@@ -1966,40 +1990,67 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
     };
   }, [user?.uid, syncTournamentsFromServer]);
 
-  // 최고 관리자 권한 관리 모달 열릴 때 전체 사용자/운영자/진행자 목록 실시간 구독
+  // 최고 관리자 권한 관리 화면 열릴 때 전체 사용자/운영자/진행자 목록 서버 동기화 + 실시간 구독
   useEffect(() => {
     if (!isSuperAdmin || !showAdminManage) return;
+
+    const sortRoles = (list) => {
+      const order = { superadmin: 0, admin: 1, scorer: 2, guest: 3 };
+      return [...list].sort((a, b) => (order[a.role] ?? 4) - (order[b.role] ?? 4));
+    };
+
+    getDocsFromServer(collection(db, 'userRoles'))
+      .then((snap) => {
+        const list = [];
+        snap.forEach((docSnap) => {
+          list.push({ id: docSnap.id, ...docSnap.data() });
+        });
+        setUserRolesList(sortRoles(list));
+      })
+      .catch(() => {});
+
     const unsub = onSnapshot(collection(db, 'userRoles'), (snapshot) => {
       const list = [];
       snapshot.forEach((docSnap) => {
         list.push({ id: docSnap.id, ...docSnap.data() });
       });
-      list.sort((a, b) => {
-        const order = { superadmin: 0, admin: 1, scorer: 2, guest: 3 };
-        return (order[a.role] ?? 4) - (order[b.role] ?? 4);
-      });
-      setUserRolesList(list);
+      setUserRolesList(sortRoles(list));
     });
+
     return () => unsub();
   }, [isSuperAdmin, showAdminManage]);
 
   const handleCreateTournament = async () => {
+    if (!isSuperAdmin || creatingTourney) return;
     const trimmed = newTourneyName.trim();
-    if (!trimmed || !isSuperAdmin || creatingTourney) return;
+    if (!trimmed) {
+      showNotice('입력 필요', '개설할 대회명을 입력해주세요. (예: 제15회 회장기 탁구대회)');
+      return;
+    }
     setCreatingTourney(true);
     try {
-      await addDoc(collection(db, 'tournaments'), {
+      await enableNetwork(db).catch(() => {});
+      const now = Date.now();
+      const payload = {
         name: trimmed,
-        createdAt: Date.now(),
+        createdAt: now,
         createdBy: user?.email || '',
         leagueSessions: createDefaultLeagueSessions(),
         tourneySessions: serializeTourneySessionsForFirestore(createDefaultTourneySessions(t)),
         rankingSystem: 'points',
         savedTemplates: []
-      });
+      };
+      const docRef = await addDoc(collection(db, 'tournaments'), payload);
       setNewTourneyName('');
+      setTournaments((prev) => {
+        if (prev.some((item) => item.id === docRef.id)) return prev;
+        return [{ id: docRef.id, ...payload }, ...prev];
+      });
+      await syncTournamentsFromServer();
+      showNotice('개설 완료', `'${trimmed}' 대회가 개설되었습니다.`);
     } catch (e) {
-      Alert.alert('오류', e.message || '대회 생성에 실패했습니다.');
+      console.error('Create tournament error:', e);
+      showNotice('대회 개설 오류', e?.message || '대회 생성에 실패했습니다. 네트워크 상태를 확인해주세요.');
     } finally {
       setCreatingTourney(false);
     }
@@ -2018,8 +2069,9 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
           );
         }
         await deleteDoc(doc(db, 'tournaments', item.id));
+        setTournaments((prev) => prev.filter((tItem) => tItem.id !== item.id));
       } catch (e) {
-        Alert.alert('오류', '대회 삭제에 실패했습니다.');
+        showNotice('오류', '대회 삭제에 실패했습니다.');
       }
     };
     if (Platform.OS === 'web') {
@@ -2039,7 +2091,7 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
     if (!isSuperAdmin || opCreating) return;
     const email = newOpEmail.trim();
     if (!email || newOpPw.length < 6) {
-      Alert.alert('입력 오류', '운영자/진행자 이메일과 6자 이상의 초기 비밀번호를 입력해주세요.');
+      showNotice('입력 오류', '운영자/진행자 이메일과 6자 이상의 초기 비밀번호를 입력해주세요.');
       return;
     }
     setOpCreating(true);
@@ -2061,9 +2113,9 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
       setNewOpPw('');
       setNewOpMemo('');
       const roleLabel = newOpRole === 'scorer' ? '진행자(점수/승자 입력 전용)' : '운영자(전체 경기 운영)';
-      Alert.alert('발급 완료', `[${email}] 계정이 생성되고 '${roleLabel}' 권한이 부여되었습니다.`);
+      showNotice('발급 완료', `[${email}] 계정이 생성되고 '${roleLabel}' 권한이 부여되었습니다.`);
     } catch (e) {
-      Alert.alert('계정 생성 오류', e.message || '운영자 계정 생성에 실패했습니다.');
+      showNotice('계정 생성 오류', e?.message || '운영자 계정 생성에 실패했습니다.');
     } finally {
       setOpCreating(false);
     }
@@ -2082,7 +2134,7 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
         { merge: true }
       );
     } catch (e) {
-      Alert.alert('오류', '권한 변경에 실패했습니다.');
+      showNotice('오류', '권한 변경에 실패했습니다.');
     }
   };
 
@@ -2097,9 +2149,9 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
     const doDeleteUser = async () => {
       try {
         await deleteDoc(doc(db, 'userRoles', targetUser.id));
-        Alert.alert('삭제 완료', `[${displayLabel}] 계정의 권한 및 목록이 삭제되었습니다.`);
+        showNotice('삭제 완료', `[${displayLabel}] 계정의 권한 및 목록이 삭제되었습니다.`);
       } catch (e) {
-        Alert.alert('오류', '계정 삭제에 실패했습니다.');
+        showNotice('오류', '계정 삭제에 실패했습니다.');
       }
     };
 
@@ -2122,6 +2174,256 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
       );
     }
   };
+
+  // 최고 관리자 전용: 운영자·진행자 관리 전체 화면 (웹 모달 이슈 없이 즉시 전환)
+  if (isSuperAdmin && showAdminManage) {
+    return (
+      <View style={styles.screenContainer}>
+        <View style={styles.header}>
+          <TouchableOpacity onPress={() => setShowAdminManage(false)}>
+            <Text style={styles.backBtn}>{t('backToTournaments')}</Text>
+          </TouchableOpacity>
+          <Text style={[styles.headerTitle, { color: '#D93025', flexShrink: 1 }]} numberOfLines={1}>
+            👑 운영자 · 진행자 계정 및 권한 관리
+          </Text>
+          <View style={{ width: 60 }} />
+        </View>
+
+        <ScrollView
+          contentContainerStyle={{ padding: 18, paddingBottom: 100, maxWidth: 680, width: '100%', alignSelf: 'center' }}
+          keyboardShouldPersistTaps="always"
+        >
+          <View
+            style={{
+              backgroundColor: '#fff5f5',
+              padding: 12,
+              borderRadius: 10,
+              borderWidth: 1,
+              borderColor: '#f5c2c7',
+              marginBottom: 16
+            }}
+          >
+            <Text style={{ fontSize: 12, color: '#444', lineHeight: 19 }}>
+              • <Text style={{ fontWeight: 'bold', color: '#188038' }}>운영자</Text>: 선수 DB, 조 편성, 대진표 생성/초기화, 점수 입력 등 모든 권한{'\n'}
+              • <Text style={{ fontWeight: 'bold', color: '#E37400' }}>진행자</Text>: 선수 DB·조 편성 제외, 리그 점수 및 토너먼트 승자 입력·수정만 가능
+            </Text>
+          </View>
+
+          {/* 1. 새 운영자·진행자 ID 즉시 발급 */}
+          <View style={styles.cardBox}>
+            <Text style={{ fontWeight: 'bold', fontSize: 15, marginBottom: 10, color: '#222' }}>
+              1. 새 운영자 · 진행자 ID 즉시 발급
+            </Text>
+
+            <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10 }}>
+              <TouchableOpacity
+                onPress={() => setNewOpRole('admin')}
+                style={{
+                  flex: 1,
+                  paddingVertical: 10,
+                  borderRadius: 8,
+                  alignItems: 'center',
+                  backgroundColor: newOpRole === 'admin' ? '#188038' : '#f1f3f4',
+                  borderWidth: 1,
+                  borderColor: newOpRole === 'admin' ? '#188038' : '#ccc'
+                }}
+              >
+                <Text style={{ fontSize: 13, fontWeight: 'bold', color: newOpRole === 'admin' ? '#fff' : '#444' }}>
+                  🛡️ 운영자 권한
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => setNewOpRole('scorer')}
+                style={{
+                  flex: 1,
+                  paddingVertical: 10,
+                  borderRadius: 8,
+                  alignItems: 'center',
+                  backgroundColor: newOpRole === 'scorer' ? '#E37400' : '#f1f3f4',
+                  borderWidth: 1,
+                  borderColor: newOpRole === 'scorer' ? '#E37400' : '#ccc'
+                }}
+              >
+                <Text style={{ fontSize: 13, fontWeight: 'bold', color: newOpRole === 'scorer' ? '#fff' : '#444' }}>
+                  ✍️ 진행자 권한
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            <TextInput
+              style={[styles.input, { flex: 0, backgroundColor: '#f9f9f9', borderRadius: 8, paddingHorizontal: 12, marginBottom: 8 }]}
+              placeholder="이메일 (예: staff1@pingpong.com)"
+              placeholderTextColor="#999"
+              autoCapitalize="none"
+              keyboardType="email-address"
+              value={newOpEmail}
+              onChangeText={setNewOpEmail}
+            />
+            <TextInput
+              style={[styles.input, { flex: 0, backgroundColor: '#f9f9f9', borderRadius: 8, paddingHorizontal: 12, marginBottom: 8 }]}
+              placeholder="초기 비밀번호 (6자 이상)"
+              placeholderTextColor="#999"
+              secureTextEntry
+              value={newOpPw}
+              onChangeText={setNewOpPw}
+            />
+            <TextInput
+              style={[styles.input, { flex: 0, backgroundColor: '#f9f9f9', borderRadius: 8, paddingHorizontal: 12, marginBottom: 12 }]}
+              placeholder="소속/이름 메모 (예: 경기부 진행자)"
+              placeholderTextColor="#999"
+              value={newOpMemo}
+              onChangeText={setNewOpMemo}
+            />
+            <TouchableOpacity
+              style={[styles.genBtn, { backgroundColor: newOpRole === 'scorer' ? '#E37400' : '#188038', padding: 13 }]}
+              disabled={opCreating}
+              onPress={handleCreateOperatorAccount}
+            >
+              <Text style={[styles.genBtnText, { fontSize: 14 }]}>
+                {opCreating
+                  ? '계정 생성 중...'
+                  : newOpRole === 'scorer'
+                  ? '진행자 ID 생성 및 권한 부여'
+                  : '운영자 ID 생성 및 권한 부여'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          {/* 2. 등록된 사용자 권한 관리 */}
+          <View style={styles.cardBox}>
+            <Text style={{ fontWeight: 'bold', fontSize: 15, marginBottom: 10, color: '#222' }}>
+              2. 등록된 사용자 권한 관리 ({userRolesList.length}명)
+            </Text>
+
+            {userRolesList.length === 0 ? (
+              <Text style={{ textAlign: 'center', color: '#888', paddingVertical: 20 }}>
+                등록된 사용자 계정이 없습니다.
+              </Text>
+            ) : (
+              userRolesList.map((u) => {
+                const isThisSuper =
+                  (u.email || '').toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() || u.role === 'superadmin';
+                const isThisAdmin = u.role === 'admin';
+                const isThisScorer = u.role === 'scorer';
+                const roleTitle = isThisSuper
+                  ? '👑 최고 관리자'
+                  : isThisAdmin
+                  ? '🛡️ 운영자'
+                  : isThisScorer
+                  ? '✍️ 진행자'
+                  : '👀 일반 사용자 (권한 승인 대기)';
+                const roleColor = isThisSuper
+                  ? '#D93025'
+                  : isThisAdmin
+                  ? '#188038'
+                  : isThisScorer
+                  ? '#E37400'
+                  : '#777';
+
+                return (
+                  <View
+                    key={u.id}
+                    style={{
+                      paddingVertical: 12,
+                      paddingHorizontal: 8,
+                      borderBottomWidth: 1,
+                      borderColor: '#eee'
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        marginBottom: 6
+                      }}
+                    >
+                      <View style={{ flex: 1, paddingRight: 8 }}>
+                        <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#222' }}>
+                          {u.name ? `${u.name} (${u.email || u.id})` : u.email || u.id}
+                        </Text>
+                        <Text style={{ fontSize: 12, color: roleColor, fontWeight: 'bold', marginTop: 2 }}>
+                          {roleTitle} {u.memo ? `· ${u.memo}` : ''}
+                        </Text>
+                      </View>
+                      {!isThisSuper && (
+                        <TouchableOpacity
+                          onPress={() => handleDeleteUserAccount(u)}
+                          style={{
+                            paddingVertical: 6,
+                            paddingHorizontal: 10,
+                            borderRadius: 6,
+                            backgroundColor: '#fff5f5',
+                            borderWidth: 1,
+                            borderColor: '#f5c2c7'
+                          }}
+                        >
+                          <Text style={{ color: '#D93025', fontSize: 12, fontWeight: 'bold' }}>계정 삭제</Text>
+                        </TouchableOpacity>
+                      )}
+                    </View>
+
+                    {!isThisSuper && (
+                      <View style={{ flexDirection: 'row', gap: 8, marginTop: 6 }}>
+                        <TouchableOpacity
+                          onPress={() => handleSetUserRole(u, 'admin')}
+                          style={{
+                            flex: 1,
+                            paddingVertical: 8,
+                            borderRadius: 6,
+                            alignItems: 'center',
+                            backgroundColor: isThisAdmin ? '#188038' : '#f1f3f4'
+                          }}
+                        >
+                          <Text style={{ color: isThisAdmin ? '#fff' : '#333', fontSize: 12, fontWeight: 'bold' }}>
+                            운영자
+                          </Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          onPress={() => handleSetUserRole(u, 'scorer')}
+                          style={{
+                            flex: 1,
+                            paddingVertical: 8,
+                            borderRadius: 6,
+                            alignItems: 'center',
+                            backgroundColor: isThisScorer ? '#E37400' : '#f1f3f4'
+                          }}
+                        >
+                          <Text style={{ color: isThisScorer ? '#fff' : '#333', fontSize: 12, fontWeight: 'bold' }}>
+                            진행자
+                          </Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          onPress={() => handleSetUserRole(u, 'guest')}
+                          style={{
+                            flex: 1,
+                            paddingVertical: 8,
+                            borderRadius: 6,
+                            alignItems: 'center',
+                            backgroundColor: !isThisAdmin && !isThisScorer ? '#5F6368' : '#f1f3f4'
+                          }}
+                        >
+                          <Text
+                            style={{
+                              color: !isThisAdmin && !isThisScorer ? '#fff' : '#333',
+                              fontSize: 12,
+                              fontWeight: 'bold'
+                            }}
+                          >
+                            일반(해제)
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
+                    )}
+                  </View>
+                );
+              })
+            )}
+          </View>
+        </ScrollView>
+      </View>
+    );
+  }
 
   const roleBadgeLabel = isSuperAdmin
     ? '👑 최고 관리자'
@@ -2181,7 +2483,7 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
         </View>
       </View>
 
-      <ScrollView contentContainerStyle={{ padding: 20, paddingBottom: 100 }} keyboardShouldPersistTaps="handled">
+      <ScrollView contentContainerStyle={{ padding: 20, paddingBottom: 100 }} keyboardShouldPersistTaps="always">
         {/* 현재 접속 권한 상태 배지 바 */}
         <View
           style={{
@@ -2283,6 +2585,7 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
                 placeholderTextColor="#999"
                 value={newTourneyName}
                 onChangeText={setNewTourneyName}
+                onSubmitEditing={handleCreateTournament}
                 maxLength={40}
               />
               <TouchableOpacity
@@ -2368,235 +2671,12 @@ function TournamentSelectScreen({ openManual, openGlobalPlayerDb }) {
           })
         )}
       </ScrollView>
-
-      {/* 최고 관리자 전용: 운영자·진행자 권한 부여 및 ID 발급 모달 */}
-      <Modal visible={showAdminManage} transparent animationType="slide">
-        <View style={styles.modalBg}>
-          <View style={[styles.modalBox, { maxHeight: '88%', width: '92%', maxWidth: 520 }]}>
-            <Text style={[styles.sectionTitle, { fontSize: 18, color: '#D93025', marginBottom: 6 }]}>
-              👑 운영자 · 진행자 계정 발급 및 권한 관리
-            </Text>
-            <Text style={{ fontSize: 12, color: '#666', marginBottom: 14, lineHeight: 18 }}>
-              • 운영자: 선수 DB, 조 편성, 대진표 생성/초기화, 점수 입력 등 모든 권한{'\n'}
-              • 진행자: 선수 DB·조 편성 제외, 리그 점수 및 토너먼트 승자 입력·수정만 가능
-            </Text>
-
-            <ScrollView style={{ maxHeight: 430 }} keyboardShouldPersistTaps="handled">
-              {/* 새 운영자·진행자 ID 즉시 발급 */}
-              <View
-                style={{
-                  backgroundColor: '#f8f9fa',
-                  padding: 14,
-                  borderRadius: 10,
-                  marginBottom: 16,
-                  borderWidth: 1,
-                  borderColor: '#e0e0e0'
-                }}
-              >
-                <Text style={{ fontWeight: 'bold', fontSize: 14, marginBottom: 10, color: '#222' }}>
-                  1. 새 운영자 · 진행자 ID 즉시 발급
-                </Text>
-
-                {/* 발급 권한 등급 선택 */}
-                <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10 }}>
-                  <TouchableOpacity
-                    onPress={() => setNewOpRole('admin')}
-                    style={{
-                      flex: 1,
-                      paddingVertical: 9,
-                      borderRadius: 8,
-                      alignItems: 'center',
-                      backgroundColor: newOpRole === 'admin' ? '#188038' : '#fff',
-                      borderWidth: 1,
-                      borderColor: newOpRole === 'admin' ? '#188038' : '#ccc'
-                    }}
-                  >
-                    <Text style={{ fontSize: 12, fontWeight: 'bold', color: newOpRole === 'admin' ? '#fff' : '#444' }}>
-                      🛡️ 운영자 권한
-                    </Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    onPress={() => setNewOpRole('scorer')}
-                    style={{
-                      flex: 1,
-                      paddingVertical: 9,
-                      borderRadius: 8,
-                      alignItems: 'center',
-                      backgroundColor: newOpRole === 'scorer' ? '#E37400' : '#fff',
-                      borderWidth: 1,
-                      borderColor: newOpRole === 'scorer' ? '#E37400' : '#ccc'
-                    }}
-                  >
-                    <Text style={{ fontSize: 12, fontWeight: 'bold', color: newOpRole === 'scorer' ? '#fff' : '#444' }}>
-                      ✍️ 진행자 권한
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-
-                <TextInput
-                  style={[styles.input, { flex: 0, backgroundColor: '#fff', borderRadius: 6, paddingHorizontal: 10, marginBottom: 8 }]}
-                  placeholder="이메일 (예: staff1@pingpong.com)"
-                  placeholderTextColor="#999"
-                  autoCapitalize="none"
-                  keyboardType="email-address"
-                  value={newOpEmail}
-                  onChangeText={setNewOpEmail}
-                />
-                <TextInput
-                  style={[styles.input, { flex: 0, backgroundColor: '#fff', borderRadius: 6, paddingHorizontal: 10, marginBottom: 8 }]}
-                  placeholder="초기 비밀번호 (6자 이상)"
-                  placeholderTextColor="#999"
-                  secureTextEntry
-                  value={newOpPw}
-                  onChangeText={setNewOpPw}
-                />
-                <TextInput
-                  style={[styles.input, { flex: 0, backgroundColor: '#fff', borderRadius: 6, paddingHorizontal: 10, marginBottom: 10 }]}
-                  placeholder="소속/이름 메모 (예: 경기부 진행자)"
-                  placeholderTextColor="#999"
-                  value={newOpMemo}
-                  onChangeText={setNewOpMemo}
-                />
-                <TouchableOpacity
-                  style={[styles.genBtn, { backgroundColor: newOpRole === 'scorer' ? '#E37400' : '#188038', padding: 12 }]}
-                  disabled={opCreating}
-                  onPress={handleCreateOperatorAccount}
-                >
-                  <Text style={[styles.genBtnText, { fontSize: 14 }]}>
-                    {opCreating
-                      ? '계정 생성 중...'
-                      : newOpRole === 'scorer'
-                      ? '진행자 ID 생성 및 권한 부여'
-                      : '운영자 ID 생성 및 권한 부여'}
-                  </Text>
-                </TouchableOpacity>
-              </View>
-
-              {/* 기존 가입자 권한 지정 / 해제 / 계정 삭제 */}
-              <Text style={{ fontWeight: 'bold', fontSize: 14, marginBottom: 10, color: '#222' }}>
-                2. 등록된 사용자 권한 관리 ({userRolesList.length}명)
-              </Text>
-              {userRolesList.map((u) => {
-                const isThisSuper = (u.email || '').toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() || u.role === 'superadmin';
-                const isThisAdmin = u.role === 'admin';
-                const isThisScorer = u.role === 'scorer';
-                const roleTitle = isThisSuper
-                  ? '👑 최고 관리자'
-                  : isThisAdmin
-                  ? '🛡️ 운영자'
-                  : isThisScorer
-                  ? '✍️ 진행자'
-                  : '👀 일반 사용자 (권한 승인 대기)';
-                const roleColor = isThisSuper
-                  ? '#D93025'
-                  : isThisAdmin
-                  ? '#188038'
-                  : isThisScorer
-                  ? '#E37400'
-                  : '#777';
-
-                return (
-                  <View
-                    key={u.id}
-                    style={{
-                      paddingVertical: 11,
-                      paddingHorizontal: 10,
-                      borderBottomWidth: 1,
-                      borderColor: '#eee'
-                    }}
-                  >
-                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                      <View style={{ flex: 1, paddingRight: 8 }}>
-                        <Text style={{ fontSize: 13, fontWeight: 'bold', color: '#222' }}>
-                          {u.name ? `${u.name} (${u.email || u.id})` : u.email || u.id}
-                        </Text>
-                        <Text style={{ fontSize: 11, color: roleColor, fontWeight: 'bold', marginTop: 2 }}>
-                          {roleTitle} {u.memo ? `· ${u.memo}` : ''}
-                        </Text>
-                      </View>
-                      {!isThisSuper && (
-                        <TouchableOpacity
-                          onPress={() => handleDeleteUserAccount(u)}
-                          style={{
-                            paddingVertical: 5,
-                            paddingHorizontal: 9,
-                            borderRadius: 6,
-                            backgroundColor: '#fff5f5',
-                            borderWidth: 1,
-                            borderColor: '#f5c2c7'
-                          }}
-                        >
-                          <Text style={{ color: '#D93025', fontSize: 11, fontWeight: 'bold' }}>계정 삭제</Text>
-                        </TouchableOpacity>
-                      )}
-                    </View>
-
-                    {!isThisSuper && (
-                      <View style={{ flexDirection: 'row', gap: 6, marginTop: 4 }}>
-                        <TouchableOpacity
-                          onPress={() => handleSetUserRole(u, 'admin')}
-                          style={{
-                            flex: 1,
-                            paddingVertical: 6,
-                            borderRadius: 6,
-                            alignItems: 'center',
-                            backgroundColor: isThisAdmin ? '#188038' : '#f1f3f4'
-                          }}
-                        >
-                          <Text style={{ color: isThisAdmin ? '#fff' : '#333', fontSize: 11, fontWeight: 'bold' }}>
-                            운영자
-                          </Text>
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          onPress={() => handleSetUserRole(u, 'scorer')}
-                          style={{
-                            flex: 1,
-                            paddingVertical: 6,
-                            borderRadius: 6,
-                            alignItems: 'center',
-                            backgroundColor: isThisScorer ? '#E37400' : '#f1f3f4'
-                          }}
-                        >
-                          <Text style={{ color: isThisScorer ? '#fff' : '#333', fontSize: 11, fontWeight: 'bold' }}>
-                            진행자
-                          </Text>
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          onPress={() => handleSetUserRole(u, 'guest')}
-                          style={{
-                            flex: 1,
-                            paddingVertical: 6,
-                            borderRadius: 6,
-                            alignItems: 'center',
-                            backgroundColor: !isThisAdmin && !isThisScorer ? '#5F6368' : '#f1f3f4'
-                          }}
-                        >
-                          <Text style={{ color: !isThisAdmin && !isThisScorer ? '#fff' : '#333', fontSize: 11, fontWeight: 'bold' }}>
-                            일반(해제)
-                          </Text>
-                        </TouchableOpacity>
-                      </View>
-                    )}
-                  </View>
-                );
-              })}
-            </ScrollView>
-
-            <TouchableOpacity
-              style={{ backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center', marginTop: 14 }}
-              onPress={() => setShowAdminManage(false)}
-            >
-              <Text style={{ fontWeight: 'bold', color: '#333' }}>닫기</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
     </View>
   );
 }
 
-
 // Part 5. 로비 화면 — 다중 대회 선택 및 최고 관리자 권한 관리 끝까지
+
 
 
 
@@ -2923,17 +3003,24 @@ function ManualScreen({ setScreen }) {
 // ==========================================
 // 👥 화면 3: 전체 대회 공용 선수 관리 DB
 // ==========================================
-function PlayerManagerScreen({ setScreen }) {
+function PlayerManagerScreen({ setScreen, backLabel }) {
   const { t } = useContext(TranslationContext);
   const { isAdmin, activeTourneyId } = useContext(AuthContext);
   const {
     globalPlayers,
     updatePlayers,
+    refreshGlobalPlayers,
     leagueSessions,
     updateLeagueSessions,
     tourneySessions,
     updateTourneySessions
   } = useContext(TournamentContext);
+
+  useEffect(() => {
+    if (typeof refreshGlobalPlayers === 'function') {
+      refreshGlobalPlayers();
+    }
+  }, [refreshGlobalPlayers]);
 
   const [selectedClub, setSelectedClub] = useState('ALL');
   const [customClubTabs, setCustomClubTabs] = useState([]);
@@ -3002,7 +3089,6 @@ function PlayerManagerScreen({ setScreen }) {
     (oldName, newName) => {
       if (!activeTourneyId || !oldName || !newName || oldName === newName) return;
 
-      // 1) 리그전 세션 갱신
       if (Array.isArray(leagueSessions) && leagueSessions.length > 0) {
         let leagueChanged = false;
         const nextLeague = leagueSessions.map((session) => {
@@ -3053,7 +3139,6 @@ function PlayerManagerScreen({ setScreen }) {
         }
       }
 
-      // 2) 토너먼트 세션 갱신 (updateTourneySessions 내부에서 serializeTourneySessionsForFirestore 자동 적용)
       if (Array.isArray(tourneySessions) && tourneySessions.length > 0) {
         let tourneyChanged = false;
         const nextTourney = tourneySessions.map((session) => {
@@ -3139,13 +3224,13 @@ function PlayerManagerScreen({ setScreen }) {
     if (!isAdmin) return;
     const trimmed = newPlayerName.trim();
     if (!trimmed) {
-      Alert.alert(t('notice'), t('enterName'));
+      showNotice(t('notice'), t('enterName'));
       return;
     }
     const norm = normalizeName(trimmed);
     const exists = normalizedList.some((p) => normalizeName(p.name) === norm);
     if (exists) {
-      Alert.alert(t('notice'), t('alreadyRegistered'));
+      showNotice(t('notice'), t('alreadyRegistered'));
       return;
     }
     const updated = [...normalizedList, { name: trimmed, club: targetClubForAdd }];
@@ -3158,7 +3243,7 @@ function PlayerManagerScreen({ setScreen }) {
   const handleCreateClub = () => {
     const trimmed = newClubInput.trim();
     if (!trimmed) {
-      Alert.alert(t('notice'), t('enterName'));
+      showNotice(t('notice'), t('enterName'));
       return;
     }
     if (!clubList.includes(trimmed)) {
@@ -3167,7 +3252,7 @@ function PlayerManagerScreen({ setScreen }) {
     setSelectedClub(trimmed);
     setNewClubInput('');
     setShowAddClubModal(false);
-    Alert.alert(t('notice'), t('clubCreateHint'));
+    showNotice(t('notice'), t('clubCreateHint'));
   };
 
   // 클럽 및 소속 선수 일괄 삭제
@@ -3212,7 +3297,7 @@ function PlayerManagerScreen({ setScreen }) {
     if (!isAdmin || !editingPlayer) return;
     const trimmedName = editNameInput.trim();
     if (!trimmedName) {
-      Alert.alert(t('notice'), t('enterName'));
+      showNotice(t('notice'), t('enterName'));
       return;
     }
     const targetClub = editClubInput.trim() || DEFAULT_CLUB_KEY;
@@ -3220,7 +3305,7 @@ function PlayerManagerScreen({ setScreen }) {
     const newNorm = normalizeName(trimmedName);
 
     if (oldNorm !== newNorm && normalizedList.some((p) => normalizeName(p.name) === newNorm)) {
-      Alert.alert(t('notice'), t('alreadyRegistered'));
+      showNotice(t('notice'), t('alreadyRegistered'));
       return;
     }
 
@@ -3236,7 +3321,7 @@ function PlayerManagerScreen({ setScreen }) {
     setEditingPlayer(null);
   };
 
-  // 명단 일괄 추가 파싱 및 반영 (쉼표, 세미콜론, 탭, 공백, 줄바꿈 모두 구분자 지원)
+  // 명단 일괄 추가 파싱 및 반영
   const handleBulkImport = () => {
     if (!isAdmin) return;
     const tokens = pasteText
@@ -3245,7 +3330,7 @@ function PlayerManagerScreen({ setScreen }) {
       .filter(Boolean);
 
     if (tokens.length === 0) {
-      Alert.alert(t('notice'), t('noPlayerImport'));
+      showNotice(t('notice'), t('noPlayerImport'));
       return;
     }
 
@@ -3260,7 +3345,7 @@ function PlayerManagerScreen({ setScreen }) {
     });
 
     if (uniqueNew.length === 0) {
-      Alert.alert(t('notice'), t('noPlayerImport'));
+      showNotice(t('notice'), t('noPlayerImport'));
       return;
     }
 
@@ -3287,7 +3372,7 @@ function PlayerManagerScreen({ setScreen }) {
     }
   };
 
-  // 명단 내보내기 (웹 클립보드 복사 / 모바일 공유 시트)
+  // 명단 내보내기
   const handleExportPlayers = async (clubFilter) => {
     const list =
       clubFilter === 'ALL'
@@ -3295,7 +3380,7 @@ function PlayerManagerScreen({ setScreen }) {
         : normalizedList.filter((p) => p.club === clubFilter);
 
     if (list.length === 0) {
-      Alert.alert(t('notice'), t('noPlayersToExport'));
+      showNotice(t('notice'), t('noPlayersToExport'));
       return;
     }
 
@@ -3321,9 +3406,9 @@ function PlayerManagerScreen({ setScreen }) {
           document.execCommand('copy');
           document.body.removeChild(ta);
         }
-        Alert.alert(t('exportSuccess'), t('exportSuccessMsg'));
+        showNotice(t('exportSuccess'), t('exportSuccessMsg'));
       } catch (e) {
-        Alert.alert(t('exportListTitle'), textBody);
+        showNotice(t('exportListTitle'), textBody);
       }
     } else {
       try {
@@ -3337,7 +3422,7 @@ function PlayerManagerScreen({ setScreen }) {
       {/* 상단 헤더 */}
       <View style={styles.header}>
         <TouchableOpacity onPress={() => setScreen('Home')}>
-          <Text style={styles.backBtn}>{t('backToMain')}</Text>
+          <Text style={styles.backBtn}>{backLabel || t('backToMain')}</Text>
         </TouchableOpacity>
         <Text style={[styles.headerTitle, { flexShrink: 1 }]} numberOfLines={1}>
           {t('playerManagerTitle')}
@@ -3381,10 +3466,7 @@ function PlayerManagerScreen({ setScreen }) {
         >
           <TouchableOpacity
             onPress={() => setSelectedClub('ALL')}
-            style={[
-              styles.clubTabChip,
-              selectedClub === 'ALL' && styles.clubTabChipActive
-            ]}
+            style={[styles.clubTabChip, selectedClub === 'ALL' && styles.clubTabChipActive]}
           >
             <Text style={[styles.clubTabText, selectedClub === 'ALL' && styles.clubTabTextActive]}>
               {t('all')} ({normalizedList.length})
@@ -3501,7 +3583,7 @@ function PlayerManagerScreen({ setScreen }) {
         data={filteredPlayers}
         keyExtractor={(item, idx) => `${item.name}_${idx}`}
         contentContainerStyle={{ padding: 14, paddingBottom: 80 }}
-        keyboardShouldPersistTaps="handled"
+        keyboardShouldPersistTaps="always"
         ListEmptyComponent={
           <View style={{ padding: 40, alignItems: 'center' }}>
             <Text style={{ fontSize: 14, color: '#888', textAlign: 'center' }}>
@@ -3572,181 +3654,190 @@ function PlayerManagerScreen({ setScreen }) {
       />
 
       {/* 모달 1: 새 클럽 추가 */}
-      <Modal visible={showAddClubModal} transparent animationType="fade">
-        <View style={styles.modalBg}>
-          <View style={[styles.modalBox, { padding: 22 }]}>
-            <Text style={[styles.sectionTitle, { fontSize: 17, marginBottom: 12 }]}>{t('newClubTitle')}</Text>
-            <TextInput
-              style={[
-                styles.input,
-                { flex: 0, width: '100%', backgroundColor: '#f9f9f9', borderRadius: 8, paddingHorizontal: 12, marginBottom: 16 }
-              ]}
-              placeholder={t('clubNamePlaceholder')}
-              placeholderTextColor="#999"
-              value={newClubInput}
-              onChangeText={setNewClubInput}
-              maxLength={25}
-            />
-            <View style={{ flexDirection: 'row', gap: 10 }}>
-              <TouchableOpacity
-                style={{ flex: 1, backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                onPress={() => setShowAddClubModal(false)}
-              >
-                <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('cancel')}</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={{ flex: 1, backgroundColor: '#1A73E8', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                onPress={handleCreateClub}
-              >
-                <Text style={{ fontWeight: 'bold', color: '#fff' }}>{t('addBtn')}</Text>
-              </TouchableOpacity>
+      {showAddClubModal && (
+        <Modal visible={true} transparent animationType="none" onRequestClose={() => setShowAddClubModal(false)}>
+          <View style={styles.modalBg}>
+            <View style={[styles.modalBox, { padding: 22 }]}>
+              <Text style={[styles.sectionTitle, { fontSize: 17, marginBottom: 12 }]}>{t('newClubTitle')}</Text>
+              <TextInput
+                style={[
+                  styles.input,
+                  { flex: 0, width: '100%', backgroundColor: '#f9f9f9', borderRadius: 8, paddingHorizontal: 12, marginBottom: 16 }
+                ]}
+                placeholder={t('clubNamePlaceholder')}
+                placeholderTextColor="#999"
+                value={newClubInput}
+                onChangeText={setNewClubInput}
+                onSubmitEditing={handleCreateClub}
+                maxLength={25}
+              />
+              <View style={{ flexDirection: 'row', gap: 10 }}>
+                <TouchableOpacity
+                  style={{ flex: 1, backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center' }}
+                  onPress={() => setShowAddClubModal(false)}
+                >
+                  <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('cancel')}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={{ flex: 1, backgroundColor: '#1A73E8', padding: 12, borderRadius: 8, alignItems: 'center' }}
+                  onPress={handleCreateClub}
+                >
+                  <Text style={{ fontWeight: 'bold', color: '#fff' }}>{t('addBtn')}</Text>
+                </TouchableOpacity>
+              </View>
             </View>
           </View>
-        </View>
-      </Modal>
+        </Modal>
+      )}
 
       {/* 모달 2: 선수 명단 일괄 추가 */}
-      <Modal visible={showPasteModal} transparent animationType="slide">
-        <View style={styles.modalBg}>
-          <View style={[styles.modalBox, { padding: 22, width: '92%', maxWidth: 480 }]}>
-            <Text style={[styles.sectionTitle, { fontSize: 17, marginBottom: 6 }]}>{t('pasteModalTitle')}</Text>
-            <Text style={{ fontSize: 12, color: '#666', lineHeight: 18, marginBottom: 12 }}>
-              {t('pasteModalDesc')}
-            </Text>
-            <TextInput
-              style={{
-                borderWidth: 1,
-                borderColor: '#ccc',
-                borderRadius: 8,
-                backgroundColor: '#f9f9f9',
-                padding: 12,
-                height: 150,
-                fontSize: 14,
-                textAlignVertical: 'top',
-                marginBottom: 14
-              }}
-              multiline
-              placeholder={t('pastePlaceholder')}
-              placeholderTextColor="#999"
-              value={pasteText}
-              onChangeText={setPasteText}
-            />
-            <View style={{ flexDirection: 'row', gap: 10 }}>
-              <TouchableOpacity
-                style={{ flex: 1, backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                onPress={() => setShowPasteModal(false)}
-              >
-                <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('cancel')}</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={{ flex: 1, backgroundColor: '#34A853', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                onPress={handleBulkImport}
-              >
-                <Text style={{ fontWeight: 'bold', color: '#fff' }}>{t('addBtn')}</Text>
-              </TouchableOpacity>
+      {showPasteModal && (
+        <Modal visible={true} transparent animationType="none" onRequestClose={() => setShowPasteModal(false)}>
+          <View style={styles.modalBg}>
+            <View style={[styles.modalBox, { padding: 22, width: '92%', maxWidth: 480 }]}>
+              <Text style={[styles.sectionTitle, { fontSize: 17, marginBottom: 6 }]}>{t('pasteModalTitle')}</Text>
+              <Text style={{ fontSize: 12, color: '#666', lineHeight: 18, marginBottom: 12 }}>
+                {t('pasteModalDesc')}
+              </Text>
+              <TextInput
+                style={{
+                  borderWidth: 1,
+                  borderColor: '#ccc',
+                  borderRadius: 8,
+                  backgroundColor: '#f9f9f9',
+                  padding: 12,
+                  height: 150,
+                  fontSize: 14,
+                  textAlignVertical: 'top',
+                  marginBottom: 14
+                }}
+                multiline
+                placeholder={t('pastePlaceholder')}
+                placeholderTextColor="#999"
+                value={pasteText}
+                onChangeText={setPasteText}
+              />
+              <View style={{ flexDirection: 'row', gap: 10 }}>
+                <TouchableOpacity
+                  style={{ flex: 1, backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center' }}
+                  onPress={() => setShowPasteModal(false)}
+                >
+                  <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('cancel')}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={{ flex: 1, backgroundColor: '#34A853', padding: 12, borderRadius: 8, alignItems: 'center' }}
+                  onPress={handleBulkImport}
+                >
+                  <Text style={{ fontWeight: 'bold', color: '#fff' }}>{t('addBtn')}</Text>
+                </TouchableOpacity>
+              </View>
             </View>
           </View>
-        </View>
-      </Modal>
+        </Modal>
+      )}
 
       {/* 모달 3: 내보내기 대상 선택 */}
-      <Modal visible={showExportModal} transparent animationType="fade">
-        <View style={styles.modalBg}>
-          <View style={[styles.modalBox, { padding: 22, maxHeight: '80%' }]}>
-            <Text style={[styles.sectionTitle, { fontSize: 17, marginBottom: 12 }]}>{t('exportSelectTitle')}</Text>
-            <ScrollView style={{ maxHeight: 320 }}>
+      {showExportModal && (
+        <Modal visible={true} transparent animationType="none" onRequestClose={() => setShowExportModal(false)}>
+          <View style={styles.modalBg}>
+            <View style={[styles.modalBox, { padding: 22, maxHeight: '80%' }]}>
+              <Text style={[styles.sectionTitle, { fontSize: 17, marginBottom: 12 }]}>{t('exportSelectTitle')}</Text>
+              <ScrollView style={{ maxHeight: 320 }}>
+                <TouchableOpacity
+                  style={styles.exportOptionBtn}
+                  onPress={() => handleExportPlayers('ALL')}
+                >
+                  <Text style={{ fontWeight: 'bold', color: '#1A73E8', fontSize: 14 }}>
+                    📋 {t('exportAllPlayers')} ({normalizedList.length}명)
+                  </Text>
+                </TouchableOpacity>
+                {clubList.map((clubKey) => {
+                  const count = normalizedList.filter((p) => p.club === clubKey).length;
+                  return (
+                    <TouchableOpacity
+                      key={clubKey}
+                      style={styles.exportOptionBtn}
+                      onPress={() => handleExportPlayers(clubKey)}
+                    >
+                      <Text style={{ fontWeight: 'bold', color: '#333', fontSize: 14 }}>
+                        🏷️ {getDisplayClubName(clubKey, t)} ({count}명)
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
               <TouchableOpacity
-                style={styles.exportOptionBtn}
-                onPress={() => handleExportPlayers('ALL')}
+                style={{ backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center', marginTop: 12 }}
+                onPress={() => setShowExportModal(false)}
               >
-                <Text style={{ fontWeight: 'bold', color: '#1A73E8', fontSize: 14 }}>
-                  📋 {t('exportAllPlayers')} ({normalizedList.length}명)
-                </Text>
-              </TouchableOpacity>
-              {clubList.map((clubKey) => {
-                const count = normalizedList.filter((p) => p.club === clubKey).length;
-                return (
-                  <TouchableOpacity
-                    key={clubKey}
-                    style={styles.exportOptionBtn}
-                    onPress={() => handleExportPlayers(clubKey)}
-                  >
-                    <Text style={{ fontWeight: 'bold', color: '#333', fontSize: 14 }}>
-                      🏷️ {getDisplayClubName(clubKey, t)} ({count}명)
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-            <TouchableOpacity
-              style={{ backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center', marginTop: 12 }}
-              onPress={() => setShowExportModal(false)}
-            >
-              <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('close')}</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
-
-      {/* 모달 4: 선수 정보(이름·부수·소속 클럽) 수정 */}
-      <Modal visible={Boolean(editingPlayer)} transparent animationType="fade">
-        <View style={styles.modalBg}>
-          <View style={[styles.modalBox, { padding: 22 }]}>
-            <Text style={[styles.sectionTitle, { fontSize: 17, marginBottom: 6 }]}>{t('editPlayerTitle')}</Text>
-            <Text style={{ fontSize: 12, color: '#666', lineHeight: 18, marginBottom: 14 }}>
-              {t('editPlayerDesc')}
-            </Text>
-
-            <Text style={styles.fieldLabel}>{t('playerNameLabel')}</Text>
-            <TextInput
-              style={[
-                styles.input,
-                { flex: 0, width: '100%', backgroundColor: '#f9f9f9', borderRadius: 8, paddingHorizontal: 12, marginBottom: 12 }
-              ]}
-              placeholder={t('playerNamePlaceholder')}
-              placeholderTextColor="#999"
-              value={editNameInput}
-              onChangeText={setEditNameInput}
-              maxLength={30}
-            />
-
-            <Text style={styles.fieldLabel}>{t('playerClubLabel')}</Text>
-            <TextInput
-              style={[
-                styles.input,
-                { flex: 0, width: '100%', backgroundColor: '#f9f9f9', borderRadius: 8, paddingHorizontal: 12, marginBottom: 10 }
-              ]}
-              placeholder={t('playerClubPlaceholder')}
-              placeholderTextColor="#999"
-              value={editClubInput}
-              onChangeText={setEditClubInput}
-              maxLength={25}
-            />
-
-            <Text style={{ fontSize: 12, color: '#1A73E8', fontWeight: 'bold', marginBottom: 16 }}>
-              {t('previewDisplayName', {
-                club: getDisplayClubName(editClubInput.trim() || DEFAULT_CLUB_KEY, t),
-                name: editNameInput.trim() || '-'
-              })}
-            </Text>
-
-            <View style={{ flexDirection: 'row', gap: 10 }}>
-              <TouchableOpacity
-                style={{ flex: 1, backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                onPress={() => setEditingPlayer(null)}
-              >
-                <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('cancel')}</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={{ flex: 1, backgroundColor: '#1A73E8', padding: 12, borderRadius: 8, alignItems: 'center' }}
-                onPress={handleSaveEditedPlayer}
-              >
-                <Text style={{ fontWeight: 'bold', color: '#fff' }}>{t('saveEditBtn')}</Text>
+                <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('close')}</Text>
               </TouchableOpacity>
             </View>
           </View>
-        </View>
-      </Modal>
+        </Modal>
+      )}
+
+      {/* 모달 4: 선수 정보(이름·부수·소속 클럽) 수정 */}
+      {Boolean(editingPlayer) && (
+        <Modal visible={true} transparent animationType="none" onRequestClose={() => setEditingPlayer(null)}>
+          <View style={styles.modalBg}>
+            <View style={[styles.modalBox, { padding: 22 }]}>
+              <Text style={[styles.sectionTitle, { fontSize: 17, marginBottom: 6 }]}>{t('editPlayerTitle')}</Text>
+              <Text style={{ fontSize: 12, color: '#666', lineHeight: 18, marginBottom: 14 }}>
+                {t('editPlayerDesc')}
+              </Text>
+
+              <Text style={styles.fieldLabel}>{t('playerNameLabel')}</Text>
+              <TextInput
+                style={[
+                  styles.input,
+                  { flex: 0, width: '100%', backgroundColor: '#f9f9f9', borderRadius: 8, paddingHorizontal: 12, marginBottom: 12 }
+                ]}
+                placeholder={t('playerNamePlaceholder')}
+                placeholderTextColor="#999"
+                value={editNameInput}
+                onChangeText={setEditNameInput}
+                maxLength={30}
+              />
+
+              <Text style={styles.fieldLabel}>{t('playerClubLabel')}</Text>
+              <TextInput
+                style={[
+                  styles.input,
+                  { flex: 0, width: '100%', backgroundColor: '#f9f9f9', borderRadius: 8, paddingHorizontal: 12, marginBottom: 10 }
+                ]}
+                placeholder={t('playerClubPlaceholder')}
+                placeholderTextColor="#999"
+                value={editClubInput}
+                onChangeText={setEditClubInput}
+                maxLength={25}
+              />
+
+              <Text style={{ fontSize: 12, color: '#1A73E8', fontWeight: 'bold', marginBottom: 16 }}>
+                {t('previewDisplayName', {
+                  club: getDisplayClubName(editClubInput.trim() || DEFAULT_CLUB_KEY, t),
+                  name: editNameInput.trim() || '-'
+                })}
+              </Text>
+
+              <View style={{ flexDirection: 'row', gap: 10 }}>
+                <TouchableOpacity
+                  style={{ flex: 1, backgroundColor: '#ccc', padding: 12, borderRadius: 8, alignItems: 'center' }}
+                  onPress={() => setEditingPlayer(null)}
+                >
+                  <Text style={{ fontWeight: 'bold', color: '#333' }}>{t('cancel')}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={{ flex: 1, backgroundColor: '#1A73E8', padding: 12, borderRadius: 8, alignItems: 'center' }}
+                  onPress={handleSaveEditedPlayer}
+                >
+                  <Text style={{ fontWeight: 'bold', color: '#fff' }}>{t('saveEditBtn')}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+      )}
     </View>
   );
 }
