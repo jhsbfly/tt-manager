@@ -401,7 +401,46 @@ export function extractNumber(str) {
   return match ? parseInt(match[0], 10) : 9999;
 }
 
-// 확장된 선수 DB 객체 정규화 (기존 { name, club } 데이터와 100% 하위 호환)
+// 휴대폰 번호 뒷 4자리 추출 헬퍼 (간편인증 PIN 자동 적용·대조용)
+export function extractPhoneLast4(phone) {
+  const digits = String(phone || '').replace(/[^0-9]/g, '');
+  return digits.length >= 4 ? digits.slice(-4) : '';
+}
+
+// 특정 경기(m.p1, m.p2)에 해당 선수가 출전했는지 판별 (본인 출전 경기만 허용, 심판 배정 경기 제외)
+export function isPlayerInMatch(match, playerName) {
+  if (!match || !playerName) return false;
+  const target = normalizeName(playerName);
+  if (!target) return false;
+  const p1 = match.p1;
+  const p2 = match.p2;
+  if (p1 && p1 !== 'BYE' && p1 !== 'WAITING' && normalizeName(p1) === target) return true;
+  if (p2 && p2 !== 'BYE' && p2 !== 'WAITING' && normalizeName(p2) === target) return true;
+  return false;
+}
+
+// 개별 경기 점수/승자 입력 권한 판별 (운영자 · 스태프 진행자 · 선수 DB 지정 진행자 · 참가 선수 본인)
+export function canPlayerScoreMatch(match, authState, stage = 'any') {
+  if (!match || !authState) return false;
+  if (authState.isTournamentClosed) return false;
+  if (authState.isAdmin || authState.isStaffScorer) return true;
+  const ps = authState.playerScorer;
+  if (!ps || !ps.name) return false;
+  // 선수 관리 DB에서 '전체 경기 진행자(all)'로 지정된 경우
+  if (ps.scope === 'all') return true;
+  // '본인 출전 경기만(own)' 권한인 경우 (일반 참가 선수는 리그/토너먼트 ON/OFF 스위치 준수)
+  if (ps.source !== 'playerDb') {
+    if (stage === 'league' && authState.allowLeagueSelfScore === false) return false;
+    if (stage === 'tournament' && authState.allowTourneySelfScore === false) return false;
+    if (stage === 'any' && authState.activeTournamentAllowSelfScore === false) return false;
+  }
+  if (ps.tournamentId && authState.activeTourneyId && ps.tournamentId !== authState.activeTourneyId) {
+    return false;
+  }
+  return isPlayerInMatch(match, ps.name);
+}
+
+// 확장된 선수 DB 객체 정규화 (기존 { name, club } 데이터와 100% 하위 호환 · 진행자 기본 범위는 본인 출전 경기만)
 export function normalizePlayerRecord(item) {
   if (typeof item === 'string') {
     return {
@@ -409,7 +448,11 @@ export function normalizePlayerRecord(item) {
       club: DEFAULT_CLUB_KEY,
       teamName: '',
       detailRating: '',
-      note: ''
+      note: '',
+      phone: '',
+      isScorer: false,
+      scorerScope: 'own',
+      scorerPin: ''
     };
   }
   return {
@@ -420,7 +463,11 @@ export function normalizePlayerRecord(item) {
       item?.detailRating !== undefined && item?.detailRating !== null
         ? String(item.detailRating).trim()
         : '',
-    note: (item?.note || '').trim()
+    note: (item?.note || '').trim(),
+    phone: (item?.phone || '').trim(),
+    isScorer: Boolean(item?.isScorer),
+    scorerScope: item?.scorerScope === 'all' ? 'all' : 'own',
+    scorerPin: String(item?.scorerPin || '').replace(/[^0-9]/g, '').slice(0, 4)
   };
 }
 
@@ -791,8 +838,11 @@ export function createDefaultTourneyDetails() {
     matchFormat: '',     // 경기 방식
     eligibility: '',     // 참가자격
     awards: '',          // 시상
-    posterImage: '',     // 대회 요강/포스터 이미지 Data URL
-    attachmentNote: ''   // 추가 파일·안내 메모
+    posterImage: '',            // 대회 요강/포스터 이미지 Data URL
+    attachmentNote: '',         // 추가 파일·안내 메모
+    allowPlayerSelfScore: true, // 참가 선수 본인 출전 경기 점수 입력 허용 (전체 기본값)
+    allowLeagueSelfScore: true, // 리그전 참가자 전체 본인 출전 경기 진행자 권한 ON/OFF
+    allowTourneySelfScore: true // 토너먼트 참가자 전체 본인 출전 경기 진행자 권한 ON/OFF
   };
 }
 
@@ -874,8 +924,21 @@ export function deserializeTourneySessionsFromFirestore(rawSessions) {
   return rawSessions.map((s) => {
     const roundsArr = deserializeRoundsFromFirestore(s.rounds, s.roundsMap);
     const hasRounds = roundsArr.length > 0;
+    const hasCustomManualSeeds = Object.values(s.seeds || {}).some(
+      (v) => v && v !== 'UNSELECTED'
+    );
+    // 명시적으로 '직접 인원/시드 설정'을 선택한 경우가 아니면 '리그전 결과 불러오기'를 기본 선택
+    const resolvedImportMode =
+      s.manualModeExplicit === true
+        ? false
+        : s.importMode === true
+        ? true
+        : hasRounds || hasCustomManualSeeds
+        ? Boolean(s.importMode)
+        : true;
     return {
       ...s,
+      importMode: resolvedImportMode,
       rounds: roundsArr,
       isActive: hasRounds ? true : Boolean(s.isActive),
       isLocked: hasRounds ? true : Boolean(s.isLocked)
@@ -1042,6 +1105,83 @@ export function getStandardBracketOrder(size) {
   return order;
 }
 
+// 토너먼트 부서(조)별 1위(우승)·2위(준우승)·공동 3위 자동 추출 헬퍼
+export function extractTournamentDivisionRanking(session) {
+  if (!session) {
+    return {
+      id: '',
+      name: '',
+      size: 0,
+      status: 'waiting',
+      winner: null,
+      runnerUp: null,
+      thirds: [],
+      finalScore: ''
+    };
+  }
+  const rounds = deserializeRoundsFromFirestore(session.rounds, session.roundsMap);
+  const size = session.size || (rounds[0] ? rounds[0].length * 2 : 0);
+  if (!Array.isArray(rounds) || rounds.length === 0) {
+    return {
+      id: session.id || '',
+      name: session.name || '',
+      size,
+      status: 'waiting',
+      winner: null,
+      runnerUp: null,
+      thirds: [],
+      finalScore: ''
+    };
+  }
+
+  const isRealPlayer = (p) => Boolean(p && p !== 'BYE' && p !== 'WAITING');
+  const finalMatch = rounds[rounds.length - 1]?.[0] || null;
+  const semiRound = rounds.length >= 2 ? rounds[rounds.length - 2] : null;
+
+  const thirds = [];
+  if (Array.isArray(semiRound)) {
+    semiRound.forEach((m) => {
+      if (m && isRealPlayer(m.winner)) {
+        const loser = m.p1 === m.winner ? m.p2 : m.p1;
+        if (isRealPlayer(loser) && !thirds.includes(loser)) {
+          thirds.push(loser);
+        }
+      }
+    });
+  }
+
+  let winner = null;
+  let runnerUp = null;
+  let finalScore = '';
+  let status = 'in_progress';
+
+  if (finalMatch && isRealPlayer(finalMatch.winner)) {
+    winner = finalMatch.winner;
+    const rawRunnerUp = finalMatch.p1 === winner ? finalMatch.p2 : finalMatch.p1;
+    runnerUp = isRealPlayer(rawRunnerUp) ? rawRunnerUp : null;
+    status = 'completed';
+
+    const s1 = finalMatch.s1 !== undefined && finalMatch.s1 !== null ? String(finalMatch.s1).trim() : '';
+    const s2 = finalMatch.s2 !== undefined && finalMatch.s2 !== null ? String(finalMatch.s2).trim() : '';
+    if (s1 !== '' || s2 !== '') {
+      const wScore = finalMatch.p1 === winner ? (s1 || '0') : (s2 || '0');
+      const lScore = finalMatch.p1 === winner ? (s2 || '0') : (s1 || '0');
+      finalScore = `${wScore} : ${lScore}`;
+    }
+  }
+
+  return {
+    id: session.id || '',
+    name: session.name || '',
+    size,
+    status,
+    winner,
+    runnerUp,
+    thirds,
+    finalScore
+  };
+}
+
 export function createDefaultLeagueSessions() {
   return [{ id: 'g1', name: '1조', players: [], matches: [], tieBreakers: {} }];
 }
@@ -1054,7 +1194,8 @@ export function createDefaultTourneySessions(t) {
       name: tr('integrated'),
       isActive: false,
       isLocked: false,
-      importMode: false,
+      importMode: true,
+      manualModeExplicit: false,
       rankStart: '1',
       rankEnd: '2',
       importedPlayers: null,
@@ -1070,7 +1211,8 @@ export function createDefaultTourneySessions(t) {
       name: tr('upperBracket'),
       isActive: false,
       isLocked: false,
-      importMode: false,
+      importMode: true,
+      manualModeExplicit: false,
       rankStart: '1',
       rankEnd: '2',
       importedPlayers: null,
@@ -1086,7 +1228,8 @@ export function createDefaultTourneySessions(t) {
       name: tr('lowerBracket'),
       isActive: false,
       isLocked: false,
-      importMode: false,
+      importMode: true,
+      manualModeExplicit: false,
       rankStart: '3',
       rankEnd: '4',
       importedPlayers: null,
@@ -1257,6 +1400,7 @@ export const translations = {
     upperBracket: '상위부',
     lowerBracket: '하위부',
     noImportData: '가져올 리그전 데이터가 없거나 해당 순위 선수가 없습니다.',
+    importRequiredFirst: '먼저 [리그전 순위 자동 불러오기] 버튼을 눌러 본선 진출 명단을 불러와 주세요.',
     importSuccess: '리그전 순위를 반영하여 총 {count}명의 시드를 자동 배정했습니다.',
     maxPlayersReq: '최대 256명까지 가능합니다.',
     notFinished: '아직 결승전이 완료되지 않았습니다.',
@@ -1268,6 +1412,11 @@ export const translations = {
     roundOf: '{size}강',
     saveFullImage: '전체 대진표 이미지 저장',
     selectWinner: '승자 선택',
+    tourneyMatchModalTitle: '경기 결과 · 세트 점수 입력',
+    tourneySetScoreLabel: '세트 점수 입력',
+    tourneyWinnerLabel: '승자 선택 (세트 점수 입력 시 자동 선택)',
+    tourneySaveResultBtn: '결과 저장',
+    tourneySelectWinnerRequired: '세트 점수를 입력하거나 승자를 선택해 주세요.',
     matchScorecardTitle: '{groupName} 경기 기록지',
     matchRefAndTable: '심판: {ref} | 코트: ____',
     finalWinner: '최종 승자: ______________________ (서명)',
@@ -1323,11 +1472,13 @@ export const translations = {
     manualS3B4Desc: '승리한 선수를 터치하면 다음 라운드로 자동 진출하며, 잘못 입력 시 언제든 수정할 수 있습니다.',
     manualSec4Title: '👑 4. 등급별 권한 안내',
     manualS4B1Title: '최고 관리자:',
-    manualS4B1Desc: '대회 생성/삭제 및 운영자·진행자 계정을 발급하거나 권한을 부여·해제할 수 있습니다.',
+    manualS4B1Desc: '대회 생성/삭제 및 운영자·진행자 계정(이름·전화번호·이메일)을 발급하거나 권한을 부여·해제할 수 있습니다.',
     manualS4B2Title: '운영자:',
-    manualS4B2Desc: '대회 개설 및 현황 입력, 참가자 승인, 공용 선수 DB 관리, 조 편성, 점수 및 승자 입력 등 모든 경기 운영 기능을 수행합니다.',
-    manualS4ScorerTitle: '진행자:',
-    manualS4ScorerDesc: '선수 DB 및 조 편성 설정 화면은 볼 수 없으며, 리그전 점수 입력·수정과 토너먼트 승자 입력·수정만 수행할 수 있습니다.',
+    manualS4B2Desc: '대회 개설·현황 관리, 참가자 승인, 공용 선수 DB 관리(지정 진행자·PIN 설정), 조 편성, 리그전·토너먼트 참가자 본인 경기 진행자 권한 ON/OFF 제어 등 모든 경기 운영 기능을 수행합니다.',
+    manualS4ScorerTitle: '진행자 (스태프 · 선수 DB 지정):',
+    manualS4ScorerDesc: '이메일로 발급받은 스태프 진행자 또는 선수 DB에서 권한을 부여받은 지정 진행자(전체 경기 또는 본인 출전 경기)가 대진 설정 화면 없이 리그 점수 및 토너먼트 승자를 안전하게 입력·수정합니다.',
+    manualS4PlayerTitle: '참가 선수 (참가선수 로그인):',
+    manualS4PlayerDesc: '참가 신청 시 등록한 4자리 PIN 또는 휴대폰 번호 뒷 4자리로 [참가선수 로그인]을 하면, 운영자가 리그전·토너먼트에서 본인 입력 권한을 ON으로 허용한 경우 본인이 출전한 경기의 점수·승자만 직접 입력할 수 있습니다.',
     manualS4B3Title: '일반 관전자:',
     manualS4B3Desc: '별도 로그인 없이 대회 현황 열람, 참가 신청/조회/수정 및 실시간 현황판·대진표를 관전할 수 있습니다.',
     // --- 확장 다국어 키 (로비 · 인증 · 권한 · 대회 현황 · 신청 · 대진표 · 자동 조 편성) ---
@@ -1363,6 +1514,8 @@ export const translations = {
     newStaffSectionTitle: '➕ 새 운영자 / 진행자 계정 발급',
     staffNameLabel: '이름 / 직책 표시',
     staffNamePlaceholder: '예: 홍길동 운영위원',
+    staffPhoneLabel: '전화번호 (연락처)',
+    staffPhonePlaceholder: '예: 010-1234-5678',
     staffEmailLabel: '로그인 이메일 *',
     staffPasswordLabel: '초기 비밀번호 (6자 이상) *',
     staffPasswordPlaceholder: '6자리 이상 입력',
@@ -1399,6 +1552,7 @@ export const translations = {
     navRegistrationPending: '신청/조회/수정 ({count})',
     navBracketOverview: '전체 대진표 현황',
     navPlay: '대회보기',
+    navResults: '대회 결과',
     tourneyDetailDefault: '대회 상세',
     formEditTitle: '✏️ 대회 현황 정보 수정',
     formCreateTitle: '🏆 새 대회 개설 및 현황 등록',
@@ -1574,7 +1728,7 @@ export const translations = {
     bracketOvGoPlayBtn: '🏓 대회보기 (실시간 점수 · 대진표 이동)',
 
     // 선수 DB · 토너먼트 · 리그전 잔여 UI
-    manualCreator: '만든이: 대한민국 충청남도 부여군 부여굿뜨래탁구동호회',
+    manualCreator: '만든이: 대한민국 충청남도 부여군 부여굿뜨래탁구동호회 청마산성',
     deletePlayerConfirm: '[{club}] {name} 선수를 DB에서 삭제하시겠습니까?',
     clipboardCopyErr: '클립보드 복사에 실패했습니다: {msg}',
     detailBadge: '세부 {val}',
@@ -1678,7 +1832,93 @@ export const translations = {
     wizBackToConfigBtn: '← 설정 수정',
     wizConfirmApplyBtn: '✅ 이대로 조 편성 확정',
     wizDoneTitle: '자동 조 편성 완료',
-    wizDoneMsg: '총 {groups}개 조({players}명) 편성이 반영되었습니다.\n각 조에서 [대진표 생성 및 경기 시작]을 눌러 경기를 진행해 주세요.'
+    wizDoneMsg: '총 {groups}개 조({players}명) 편성이 반영되었습니다.\n각 조에서 [대진표 생성 및 경기 시작]을 눌러 경기를 진행해 주세요.',
+    // --- 선수 간편 PIN 인증 · 선수 DB 지정 진행자 · 본인 경기 입력 ---
+    playerScorerAllBanner: '✍️ 지정 진행자 모드 ({name}) — 전체 경기 점수·승자 입력 가능',
+    playerScorerOwnBanner: '🎯 선수 본인 입력 모드 ({name}) — 본인이 출전한 경기만 입력 가능',
+    playerQuickLoginBtn: '🎯 참가선수 로그인',
+    playerLoginTab: '🎯 참가선수 로그인 (PIN)',
+    staffLoginTab: '🛡️ 운영자 · 스태프',
+    playerLoginDesc: '참가 신청 시 등록한 이름(부수 포함)과 4자리 PIN 번호(또는 등록된 휴대폰 뒷 4자리)로 로그인하여 본인 출전 경기의 점수를 입력할 수 있습니다.',
+    playerLoginNameLabel: '참가선수 이름과 부수 (예: 홍길동6)',
+    playerLoginPinLabel: '4자리 PIN 번호 (또는 휴대폰 뒷 4자리)',
+    playerLoginPinPlaceholder: '숫자 4자리 입력',
+    playerLoginSubmitBtn: '참가선수 로그인',
+    playerLoginEnterBoth: '이름(부수 포함)과 4자리 숫자 PIN 번호를 모두 입력해 주세요.',
+    playerLoginPendingMsg: '[{name}] 님은 아직 운영자 승인 대기 상태입니다. 승인 후 점수 입력이 가능합니다.',
+    playerLoginDisabledMsg: '현재 이 대회는 참가 선수 본인 경기 점수 입력이 비활성화되어 있습니다.',
+    playerLoginNotFoundMsg: '이름(부수 포함) 또는 4자리 PIN 번호가 일치하지 않습니다.\n참가 신청 PIN 또는 휴대폰 뒷 4자리를 확인해 주세요.',
+    playerLoginSuccessTitle: '간편 인증 완료',
+    playerLoginSuccessAll: '[{name}] 님이 지정 진행자(전체 경기 입력)로 인증되었습니다.',
+    playerLoginSuccessOwn: '[{name}] 님으로 인증되었습니다.\n본인이 출전한 경기의 점수·승자만 입력할 수 있습니다.',
+    playerLogoutConfirm: '[{name}] 간편 인증을 해제(로그아웃)하시겠습니까?',
+    playModePlayerOwnPill: '🎯 [{name}] 본인 경기 입력 모드: 본인이 출전한 경기만 점수·승자 입력 가능',
+    playModePlayerAllPill: '✍️ [{name}] 지정 진행자 모드: 전체 경기 점수·승자 입력 가능',
+    myMatchBadge: '🎯 내 경기',
+    onlyMyMatchesBtn: '🎯 내 경기만',
+    lastScoredByLabel: '최근 입력: {name}',
+    ownScorerDownstreamBlocked: '이미 다음 라운드 경기가 진행되어 승자를 변경할 수 없습니다. 운영자에게 문의해 주세요.',
+    firestorePermErr: 'Firestore 보안 규칙에 의해 점수 저장이 차단되었습니다. Firebase 콘솔의 Firestore 규칙 설정을 확인해 주세요.',
+    playerPhoneLabel: '연락처 (휴대폰 번호 · 뒷 4자리 간편 PIN 활용 가능)',
+    playerPhonePlaceholder: '예: 010-1234-5678',
+    playerScorerSecTitle: '✍️ 진행자 권한 및 간편인증 PIN 설정 (운영자 전용)',
+    playerScorerToggleLabel: '선수 DB 지정 진행자 권한 부여',
+    playerScorerScopeAll: '전체 경기 진행 (대회 전체)',
+    playerScorerScopeOwn: '본인 출전 경기만 입력',
+    playerScorerPinLabel: '간편인증 4자리 PIN (미입력 시 휴대폰 뒷 4자리 적용)',
+    playerScorerPinPlaceholder: '숫자 4자리',
+    usePhoneLast4Btn: '📱 휴대폰 뒷 4자리 적용',
+    phoneLast4MissingMsg: '먼저 연락처(휴대폰 번호)를 4자리 이상 입력해 주세요.',
+    scorerPinRequiredMsg: '진행자 권한을 부여하려면 4자리 PIN 번호 또는 휴대폰 번호를 입력해 주세요.',
+    scorerBadgeAll: '✍️ 진행자(전체)',
+    scorerBadgeOwn: '🎯 진행자(본인)',
+    formAllowSelfScoreTitle: '🎯 참가 선수 본인 경기 점수 입력 허용 (간편 PIN)',
+    formAllowSelfScoreDesc: 'ON: 참가 선수가 이름 + 4자리 PIN(또는 휴대폰 뒷 4자리)으로 본인 출전 경기만 점수 입력 가능',
+    overviewSelfScoreOn: '🎯 선수 본인 점수입력 허용',
+    overviewSelfScoreOff: '🔒 운영진 전용 점수입력',
+    regPinLabelEnhanced: '간편인증 PIN (숫자 4자리 · 조회/수정 및 본인 경기 점수 입력용) *',
+    regPinAutoHint: '※ 휴대폰 번호를 입력하면 [휴대폰 뒷 4자리 적용] 버튼으로 간편하게 설정할 수 있습니다.',
+    leagueSelfScoreToggleTitle: '🎯 참가자 전체 본인 경기 진행자 권한 (리그전)',
+    tourneySelfScoreToggleTitle: '🎯 참가자 전체 본인 경기 진행자 권한 (토너먼트)',
+    selfScoreToggleSubOn: 'ON: 참가 선수가 휴대폰 뒷 4자리(또는 PIN)로 로그인해 본인 출전 경기만 입력 가능',
+    selfScoreToggleSubOff: 'OFF: 운영자·지정 진행자만 입력 가능 (일반 참가자 점수 입력 제한)',
+    leagueSelfScorePausedBanner: '🔒 현재 리그전은 운영자에 의해 참가 선수 본인 점수 입력이 OFF 상태입니다.',
+    tourneySelfScorePausedBanner: '🔒 현재 토너먼트는 운영자에 의해 참가 선수 본인 승자 입력이 OFF 상태입니다.',
+    tourneySummaryBtn: '🏆 전체 조 순위',
+    tourneySummaryTitle: '🏆 토너먼트 조(부서)별 순위표',
+    tourneyResultsPageTitle: '🏆 대회 최종 결과',
+    tourneyResultsPageSub: '토너먼트 조(부서)별 1위 · 2위 · 공동 3위 최종 입상 현황',
+    rank1Label: '1위 (우승)',
+    rank2Label: '2위 (준우승)',
+    rank3Label: '3위 (공동)',
+    divStatusCompleted: '✅ 경기 완료',
+    divStatusInProgress: '⏳ 경기 진행 중',
+    divStatusWaiting: '대진 미편성',
+    noTourneyDivisions: '등록된 토너먼트 조(부서)가 없습니다.',
+    finalScoreLabel: '결승 {score}',
+    allResultsShareTitle: '🏆 [{name}] 최종 대회 결과',
+    allResultsCopied: '전체 대회 결과가 클립보드에 복사되었습니다.',
+    closedBadge: '🔒 대회 종료',
+    ongoingBadge: '🟢 진행 중',
+    closedTag: '(종료)',
+    tourneyClosedBanner: '🔒 최종 종료된 대회입니다 — 모든 기록이 잠금 처리되어 수정할 수 없습니다.',
+    tourneyClosedNotice: '최종 종료된 대회는 수정할 수 없습니다.',
+    tourneyClosedRegNotice: '🔒 대회가 최종 종료되어 신규 신청 및 수정·승인이 마감되었습니다.',
+    closeTourneySectionTitle: '🔒 최종 대회 종료 및 잠금 관리 (운영자 이상)',
+    closeTourneyDesc: '모든 경기를 마친 뒤 대회를 종료하면 현황·참가신청·리그전·토너먼트의 모든 수정과 점수 변경이 차단되어 최종 결과가 영구 보존됩니다.',
+    closeTourneyBtn: '🔒 대회 최종 종료 및 잠금',
+    closeTourneyConfirmTitle: '최종 대회 종료 및 잠금',
+    closeTourneyConfirmMsg: '[{name}] 대회를 최종 종료하고 수정 불가 상태로 잠그시겠습니까?\n종료 후에는 모든 경기 점수, 대진표, 참가 신청, 대회 현황을 수정할 수 없습니다.',
+    closeTourneyDoneTitle: '대회 종료 완료',
+    closeTourneyDoneMsg: '[{name}] 대회가 최종 종료되어 수정 불가 상태로 잠금 처리되었습니다.',
+    closeTourneyMeta: '종료 일시: {date} · 처리자: {by}',
+    closeTourneyErr: '대회 종료 처리 중 오류가 발생했습니다: {msg}',
+    reopenTourneyBtn: '🔓 종료 잠금 해제 (최고관리자 전용)',
+    reopenTourneyConfirmTitle: '대회 종료 잠금 해제',
+    reopenTourneyConfirmMsg: '[{name}] 대회의 종료 잠금을 해제하고 다시 수정 가능 상태로 전환하시겠습니까?',
+    reopenTourneyDoneTitle: '잠금 해제 완료',
+    reopenTourneyDoneMsg: '[{name}] 대회가 다시 수정 가능한 상태로 전환되었습니다.',
+    goToResultsBtn: '🏆 대회 결과 보기'
   },
   en: {
     appName: 'Table Tennis Live Manager',
@@ -1832,6 +2072,7 @@ export const translations = {
     upperBracket: 'Upper',
     lowerBracket: 'Lower',
     noImportData: 'No league data or matching players found.',
+    importRequiredFirst: 'Please tap [Auto-Import League Standings] first to load participants.',
     importSuccess: 'Auto-seeded {count} players from league standings.',
     maxPlayersReq: 'Maximum 256 players allowed.',
     notFinished: 'Finals not yet completed.',
@@ -1843,6 +2084,11 @@ export const translations = {
     roundOf: 'Round of {size}',
     saveFullImage: 'Save Full Bracket Image',
     selectWinner: 'Select Winner',
+    tourneyMatchModalTitle: 'Match Result & Set Score',
+    tourneySetScoreLabel: 'Set Score',
+    tourneyWinnerLabel: 'Winner (Auto-selected by score)',
+    tourneySaveResultBtn: 'Save Result',
+    tourneySelectWinnerRequired: 'Please enter set scores or select a winner.',
     matchScorecardTitle: '{groupName} Match Card',
     matchRefAndTable: 'Ref: {ref} | Table: ____',
     finalWinner: 'Winner: ______________________ (Sign)',
@@ -1898,11 +2144,13 @@ export const translations = {
     manualS3B4Desc: 'Tap winner to advance or modify results anytime.',
     manualSec4Title: '👑 4. Role & Permission System',
     manualS4B1Title: 'Super Admin:',
-    manualS4B1Desc: 'Can create/delete tournaments and create or manage operator/scorer permissions.',
+    manualS4B1Desc: 'Can create/delete tournaments and issue or manage operator/scorer accounts (name, phone, email).',
     manualS4B2Title: 'Operator (Admin):',
-    manualS4B2Desc: 'Can create tournaments, approve registrations, and manage players, groups, scores, and brackets.',
-    manualS4ScorerTitle: 'Scorer:',
-    manualS4ScorerDesc: 'Cannot view Player DB or bracket setup screens; can only enter and modify match scores and winners.',
+    manualS4B2Desc: 'Can create tournaments, approve entries, manage Global Player DB (designated scorers & PINs), form groups, and toggle player self-scoring ON/OFF in League and Tournament screens.',
+    manualS4ScorerTitle: 'Scorer (Staff · DB Designated):',
+    manualS4ScorerDesc: 'Staff scorers (email) or players designated in Player DB (All Matches or Own Matches) can enter and update scores/winners without access to setup screens.',
+    manualS4PlayerTitle: 'Participant (Player Login):',
+    manualS4PlayerDesc: 'Approved players can log in via [Player Login] using their 4-digit PIN or last 4 digits of their registered phone number to enter scores/winners for their own matches only when enabled by an operator.',
     manualS4B3Title: 'Spectator (Guest):',
     manualS4B3Desc: 'Can view tournament details, register/check entries, and watch live boards and brackets.',
     // --- Extended i18n keys (Lobby · Auth · Roles · Overview · Registration · Brackets · Auto Group Wizard) ---
@@ -1938,6 +2186,8 @@ export const translations = {
     newStaffSectionTitle: '➕ Create New Operator / Scorer Account',
     staffNameLabel: 'Name / Title',
     staffNamePlaceholder: 'e.g., Hong Staff',
+    staffPhoneLabel: 'Phone Number',
+    staffPhonePlaceholder: 'e.g., 010-1234-5678',
     staffEmailLabel: 'Login Email *',
     staffPasswordLabel: 'Initial Password (6+ chars) *',
     staffPasswordPlaceholder: 'Enter 6+ characters',
@@ -1974,6 +2224,7 @@ export const translations = {
     navRegistrationPending: 'Register / Check ({count})',
     navBracketOverview: 'All Brackets',
     navPlay: 'Live Play',
+    navResults: 'Results',
     tourneyDetailDefault: 'Tournament Details',
     formEditTitle: '✏️ Edit Tournament Info',
     formCreateTitle: '🏆 Create New Tournament',
@@ -2149,7 +2400,7 @@ export const translations = {
     bracketOvGoPlayBtn: '🏓 Go to Live Play (Scores & Brackets)',
 
     // Player DB · Tournament · League Remaining UI
-    manualCreator: 'Created by: Buyeo Goodtrae TT Club, Buyeo-gun, South Korea',
+    manualCreator: 'Created by: Buyeo Goodtrae TT Club (Cheongmasanseong), Buyeo-gun, South Korea',
     deletePlayerConfirm: 'Delete [{club}] {name} from the Player DB?',
     clipboardCopyErr: 'Failed to copy to clipboard: {msg}',
     detailBadge: 'Rating {val}',
@@ -2253,7 +2504,93 @@ export const translations = {
     wizBackToConfigBtn: '← Edit Options',
     wizConfirmApplyBtn: '✅ Confirm & Apply Groups',
     wizDoneTitle: 'Auto Grouping Complete',
-    wizDoneMsg: '{groups} groups ({players} players) have been created.\nOpen each group and tap [Generate Schedule & Start] to begin.'
+    wizDoneMsg: '{groups} groups ({players} players) have been created.\nOpen each group and tap [Generate Schedule & Start] to begin.',
+    // --- Player Quick PIN Auth · DB Designated Scorer · Own Match Scoring ---
+    playerScorerAllBanner: '✍️ Designated Scorer ({name}) — Can score all matches',
+    playerScorerOwnBanner: '🎯 Player Self-Score ({name}) — Own matches only',
+    playerQuickLoginBtn: '🎯 Player Login',
+    playerLoginTab: '🎯 Player Login (PIN)',
+    staffLoginTab: '🛡️ Staff Login',
+    playerLoginDesc: 'Log in with your registered name (with division) and 4-digit PIN (or last 4 digits of your phone) to score your own matches.',
+    playerLoginNameLabel: 'Player Name & Division (e.g., Hong6)',
+    playerLoginPinLabel: '4-Digit PIN (or Phone Last 4)',
+    playerLoginPinPlaceholder: '4 digits',
+    playerLoginSubmitBtn: 'Player Login',
+    playerLoginEnterBoth: 'Please enter both name (with division) and a 4-digit PIN.',
+    playerLoginPendingMsg: '[{name}] is still pending operator approval.',
+    playerLoginDisabledMsg: 'Player self-scoring is currently disabled for this tournament.',
+    playerLoginNotFoundMsg: 'Name or 4-digit PIN does not match.\nCheck your registration PIN or phone last 4 digits.',
+    playerLoginSuccessTitle: 'Verified',
+    playerLoginSuccessAll: '[{name}] verified as Designated Scorer (all matches).',
+    playerLoginSuccessOwn: 'Verified as [{name}].\nYou can enter scores for your own matches only.',
+    playerLogoutConfirm: 'Log out from [{name}] scorer session?',
+    playModePlayerOwnPill: '🎯 [{name}] Self-Score Mode: Own matches only',
+    playModePlayerAllPill: '✍️ [{name}] Designated Scorer Mode: All matches',
+    myMatchBadge: '🎯 My Match',
+    onlyMyMatchesBtn: '🎯 My Matches',
+    lastScoredByLabel: 'Last updated by: {name}',
+    ownScorerDownstreamBlocked: 'Cannot change winner because next round has already started. Please contact an operator.',
+    firestorePermErr: 'Score update blocked by Firestore Security Rules. Please check your Firebase Rules.',
+    playerPhoneLabel: 'Phone Number (Optional · Last 4 digits can be used as PIN)',
+    playerPhonePlaceholder: 'e.g., 010-1234-5678',
+    playerScorerSecTitle: '✍️ Scorer Role & Quick PIN Settings (Admin Only)',
+    playerScorerToggleLabel: 'Grant Designated Scorer Role',
+    playerScorerScopeAll: 'All Matches',
+    playerScorerScopeOwn: 'Own Matches Only',
+    playerScorerPinLabel: '4-Digit Quick PIN (Defaults to phone last 4)',
+    playerScorerPinPlaceholder: '4 digits',
+    usePhoneLast4Btn: '📱 Use Phone Last 4',
+    phoneLast4MissingMsg: 'Enter at least 4 digits in phone number first.',
+    scorerPinRequiredMsg: 'Enter a 4-digit PIN or phone number to grant Scorer role.',
+    scorerBadgeAll: '✍️ Scorer(All)',
+    scorerBadgeOwn: '🎯 Scorer(Own)',
+    formAllowSelfScoreTitle: '🎯 Allow Player Self-Scoring (Quick PIN)',
+    formAllowSelfScoreDesc: 'ON: Approved players can score their own matches using Name + 4-digit PIN',
+    overviewSelfScoreOn: '🎯 Self-Scoring ON',
+    overviewSelfScoreOff: '🔒 Staff Scoring Only',
+    regPinLabelEnhanced: '4-Digit PIN (For Lookup/Edit & Own Match Scoring) *',
+    regPinAutoHint: '※ Enter your phone number and tap [Use Phone Last 4] for quick setup.',
+    leagueSelfScoreToggleTitle: '🎯 All Players Own-Match Scorer Permission (League)',
+    tourneySelfScoreToggleTitle: '🎯 All Players Own-Match Scorer Permission (Tournament)',
+    selfScoreToggleSubOn: 'ON: Players can log in with phone last 4 digits (or PIN) to score their own matches only',
+    selfScoreToggleSubOff: 'OFF: Operators & designated scorers only (general player scoring locked)',
+    leagueSelfScorePausedBanner: '🔒 Player self-scoring is currently turned OFF for League by the operator.',
+    tourneySelfScorePausedBanner: '🔒 Player self-scoring is currently turned OFF for Tournament by the operator.',
+    tourneySummaryBtn: '🏆 Division Ranks',
+    tourneySummaryTitle: '🏆 Tournament Division Standings',
+    tourneyResultsPageTitle: '🏆 Final Tournament Results',
+    tourneyResultsPageSub: '1st, 2nd, and Joint 3rd Place Standings by Division',
+    rank1Label: '1st (Champion)',
+    rank2Label: '2nd (Runner-up)',
+    rank3Label: '3rd (Joint)',
+    divStatusCompleted: '✅ Completed',
+    divStatusInProgress: '⏳ In Progress',
+    divStatusWaiting: 'Not Started',
+    noTourneyDivisions: 'No tournament divisions registered.',
+    finalScoreLabel: 'Final {score}',
+    allResultsShareTitle: '🏆 [{name}] Final Tournament Results',
+    allResultsCopied: 'Final tournament results copied to clipboard.',
+    closedBadge: '🔒 Closed',
+    ongoingBadge: '🟢 Ongoing',
+    closedTag: '(Closed)',
+    tourneyClosedBanner: '🔒 Tournament Closed — All records are locked and cannot be modified.',
+    tourneyClosedNotice: 'This tournament is closed and cannot be modified.',
+    tourneyClosedRegNotice: '🔒 Tournament is closed. Registration and editing are locked.',
+    closeTourneySectionTitle: '🔒 Finalize & Lock Tournament (Operators)',
+    closeTourneyDesc: 'Closing the tournament locks all info, registrations, league scores, and knockout brackets so final records are permanently preserved.',
+    closeTourneyBtn: '🔒 Close & Lock Tournament',
+    closeTourneyConfirmTitle: 'Close & Lock Tournament',
+    closeTourneyConfirmMsg: 'Close and lock [{name}]?\nOnce closed, no scores, brackets, registrations, or tournament details can be edited.',
+    closeTourneyDoneTitle: 'Tournament Closed',
+    closeTourneyDoneMsg: '[{name}] has been closed and locked as read-only.',
+    closeTourneyMeta: 'Closed at: {date} · By: {by}',
+    closeTourneyErr: 'Failed to close tournament: {msg}',
+    reopenTourneyBtn: '🔓 Unlock Tournament (Super Admin Only)',
+    reopenTourneyConfirmTitle: 'Unlock Closed Tournament',
+    reopenTourneyConfirmMsg: 'Unlock [{name}] and allow editing again?',
+    reopenTourneyDoneTitle: 'Tournament Unlocked',
+    reopenTourneyDoneMsg: '[{name}] is now open for editing again.',
+    goToResultsBtn: '🏆 View Results'
   }
 };
 
@@ -2266,17 +2603,35 @@ export const TournamentContext = createContext();
 // ==========================================
 
 export const styles = StyleSheet.create({
-  safeArea: { flex: 1, backgroundColor: '#fcfcfc' },
-  container: { flex: 1 },
-  screenContainer: { flex: 1, width: '100%', maxWidth: '100%', overflow: 'hidden' },
+  // --- 전역 레이아웃 & 캔버스 ---
+  safeArea: { flex: 1, backgroundColor: '#F1F5F9' },
+  container: { flex: 1, backgroundColor: '#F1F5F9' },
+  screenContainer: {
+    flex: 1,
+    width: '100%',
+    maxWidth: '100%',
+    overflow: 'hidden',
+    backgroundColor: '#F1F5F9'
+  },
+  pageContentWrap: {
+    width: '100%',
+    maxWidth: 960,
+    alignSelf: 'center',
+    paddingHorizontal: 16,
+    paddingTop: 16,
+    paddingBottom: 48
+  },
+
+  // --- 상단 헤더 & 네비게이션 ---
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    padding: 15,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
     borderBottomWidth: 1,
-    borderColor: '#ddd',
-    backgroundColor: '#fff'
+    borderColor: '#E2E8F0',
+    backgroundColor: '#FFFFFF'
   },
   topAuthHeader: {
     flexDirection: 'row',
@@ -2284,46 +2639,49 @@ export const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     width: '100%',
-    paddingHorizontal: 12,
+    paddingHorizontal: 14,
     paddingVertical: 10,
-    gap: 6,
-    backgroundColor: '#fff',
+    gap: 8,
+    backgroundColor: '#FFFFFF',
     borderBottomWidth: 1,
-    borderColor: '#eee'
+    borderColor: '#E2E8F0'
   },
-  // 대회 상세 상단 4대 메뉴 바 (메인 / 신청·조회·수정 / 전체 대진표 현황 / 대회보기)
+  // 대회 상세 상단 4대 메뉴 바 (세그먼트 스타일)
   topNavBar: {
     flexDirection: 'row',
-    backgroundColor: '#f1f5fb',
-    borderBottomWidth: 1.5,
-    borderColor: '#d2e3fc',
-    paddingHorizontal: 6,
-    paddingVertical: 6,
-    gap: 6
+    backgroundColor: '#F1F5F9',
+    marginHorizontal: 12,
+    marginVertical: 8,
+    padding: 4,
+    borderRadius: 12,
+    gap: 4
   },
   topNavTab: {
     flex: 1,
-    paddingVertical: 9,
-    paddingHorizontal: 4,
-    borderRadius: 8,
-    backgroundColor: '#fff',
-    borderWidth: 1,
-    borderColor: '#dce6f7',
+    paddingVertical: 8,
+    paddingHorizontal: 6,
+    borderRadius: 9,
+    backgroundColor: 'transparent',
     alignItems: 'center',
     justifyContent: 'center'
   },
   topNavTabActive: {
-    backgroundColor: '#1A73E8',
-    borderColor: '#1A73E8'
+    backgroundColor: '#2563EB',
+    shadowColor: '#2563EB',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.18,
+    shadowRadius: 4,
+    elevation: 2
   },
   topNavTabText: {
     fontSize: 12,
-    fontWeight: 'bold',
-    color: '#333',
+    fontWeight: '600',
+    color: '#475569',
     textAlign: 'center'
   },
   topNavTabTextActive: {
-    color: '#fff'
+    color: '#FFFFFF',
+    fontWeight: '700'
   },
   headerActionGroup: {
     flexDirection: 'row',
@@ -2334,465 +2692,757 @@ export const styles = StyleSheet.create({
   },
   headerActionBtn: {
     paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderRadius: 16,
-    backgroundColor: '#f0f0f0',
+    paddingHorizontal: 11,
+    borderRadius: 999,
+    backgroundColor: '#F8FAFC',
     borderWidth: 1,
-    borderColor: '#ddd'
+    borderColor: '#E2E8F0'
   },
   adminInfoBadge: {
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderRadius: 16,
+    paddingVertical: 5,
+    paddingHorizontal: 11,
+    borderRadius: 999,
     borderWidth: 1,
     maxWidth: '100%',
     flexShrink: 1
   },
   dashboardLockSummaryPill: {
-    paddingVertical: 6,
+    paddingVertical: 7,
     paddingHorizontal: 14,
-    borderRadius: 16,
-    backgroundColor: '#FFF8E1',
+    borderRadius: 999,
+    backgroundColor: '#EFF6FF',
     borderWidth: 1,
-    borderColor: '#FFE082',
+    borderColor: '#BFDBFE',
     marginBottom: 20
   },
   dashboardLockSummaryText: {
     fontSize: 12,
-    fontWeight: 'bold',
-    color: '#8D6E63',
+    fontWeight: '600',
+    color: '#1D4ED8',
     textAlign: 'center'
   },
-  backBtn: { fontSize: 14, color: '#1A73E8', fontWeight: 'bold' },
-  headerTitle: { fontSize: 17, fontWeight: 'bold', color: '#333' },
-  homeContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20 },
+  backBtn: { fontSize: 14, color: '#2563EB', fontWeight: '600' },
+  headerTitle: { fontSize: 16, fontWeight: '700', color: '#0F172A', letterSpacing: -0.2 },
+  homeContainer: {
+    flexGrow: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 20,
+    width: '100%',
+    maxWidth: 520,
+    alignSelf: 'center'
+  },
   langSwitchBtnInline: {
-    backgroundColor: '#f0f0f0',
+    backgroundColor: '#F8FAFC',
     paddingVertical: 6,
     paddingHorizontal: 11,
-    borderRadius: 16,
+    borderRadius: 999,
     borderWidth: 1,
-    borderColor: '#ddd'
+    borderColor: '#E2E8F0'
   },
-  langSwitchText: { fontSize: 12, fontWeight: 'bold', color: '#333' },
-  mainLogo: { fontSize: 56, marginBottom: 8 },
-  mainTitle: { fontSize: 24, fontWeight: 'bold', marginBottom: 30, color: '#333' },
-  menuBtn: { width: '100%', backgroundColor: '#34A853', padding: 18, borderRadius: 15, marginBottom: 14, elevation: 3 },
-  menuBtnText: { color: '#fff', fontSize: 17, fontWeight: 'bold', textAlign: 'center' },
+  langSwitchText: { fontSize: 12, fontWeight: '600', color: '#475569' },
+  mainLogo: { fontSize: 48, marginBottom: 8 },
+  mainTitle: { fontSize: 22, fontWeight: '800', marginBottom: 24, color: '#0F172A', letterSpacing: -0.3 },
+
+  // --- 허브 / 메뉴 카드 버튼 ---
+  menuBtn: {
+    width: '100%',
+    backgroundColor: '#2563EB',
+    paddingVertical: 16,
+    paddingHorizontal: 18,
+    borderRadius: 14,
+    marginBottom: 12,
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.06,
+    shadowRadius: 6,
+    elevation: 2
+  },
+  menuBtnText: { color: '#FFFFFF', fontSize: 16, fontWeight: '700', textAlign: 'center' },
+  hubCardBtn: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#FFFFFF',
+    paddingVertical: 15,
+    paddingHorizontal: 16,
+    borderRadius: 16,
+    marginBottom: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.04,
+    shadowRadius: 8,
+    elevation: 2
+  },
+  hubCardIconBox: {
+    width: 44,
+    height: 44,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 14
+  },
   manualMenuBtn: {
     width: '100%',
-    backgroundColor: '#f8f9fa',
-    padding: 15,
-    borderRadius: 15,
+    backgroundColor: '#FFFFFF',
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+    borderRadius: 14,
     borderWidth: 1,
-    borderColor: '#ddd',
+    borderColor: '#E2E8F0',
+    marginTop: 4
+  },
+  manualMenuBtnText: { color: '#475569', fontSize: 14, fontWeight: '600', textAlign: 'center' },
+
+  // --- 사용 설명서 ---
+  manualContent: {
+    padding: 18,
+    paddingBottom: 56,
+    width: '100%',
+    maxWidth: 840,
+    alignSelf: 'center'
+  },
+  manualSection: { marginBottom: 22 },
+  manualSectionTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: '#0F172A',
+    marginBottom: 10,
+    paddingBottom: 6,
+    borderBottomWidth: 1.5,
+    borderColor: '#CBD5E1'
+  },
+  manualBox: {
+    backgroundColor: '#FFFFFF',
+    padding: 16,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.03,
+    shadowRadius: 6,
     elevation: 1
   },
-  manualMenuBtnText: { color: '#555', fontSize: 15, fontWeight: 'bold', textAlign: 'center' },
-  manualContent: { padding: 20, paddingBottom: 50 },
-  manualSection: { marginBottom: 28 },
-  manualSectionTitle: {
-    fontSize: 17,
-    fontWeight: 'bold',
-    color: '#1A73E8',
-    marginBottom: 12,
-    borderBottomWidth: 2,
-    borderColor: '#1A73E8',
-    paddingBottom: 5
-  },
-  manualBox: { backgroundColor: '#fff', padding: 15, borderRadius: 10, borderWidth: 1, borderColor: '#eee', elevation: 1 },
-  manualText: { fontSize: 14, color: '#444', lineHeight: 22, marginBottom: 8 },
-  boldText: { fontWeight: 'bold', color: '#222' },
+  manualText: { fontSize: 14, color: '#334155', lineHeight: 23, marginBottom: 9 },
+  boldText: { fontWeight: '700', color: '#0F172A' },
+
+  // --- 공용 카드 & 섹션 ---
   cardBox: {
-    backgroundColor: '#fff',
-    padding: 16,
-    borderRadius: 12,
+    backgroundColor: '#FFFFFF',
+    padding: 18,
+    borderRadius: 16,
     borderWidth: 1,
-    borderColor: '#e0e0e0',
-    marginBottom: 16
+    borderColor: '#E2E8F0',
+    marginBottom: 14,
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.04,
+    shadowRadius: 8,
+    elevation: 2
   },
-  // 대회 현황 상세 카드 및 표 스타일
   infoSectionCard: {
-    backgroundColor: '#fff',
-    borderRadius: 12,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
     borderWidth: 1,
-    borderColor: '#e0e0e0',
-    padding: 16,
-    marginBottom: 14
+    borderColor: '#E2E8F0',
+    padding: 18,
+    marginBottom: 14,
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.04,
+    shadowRadius: 8,
+    elevation: 2
   },
   infoSectionHeader: {
     fontSize: 15,
-    fontWeight: 'bold',
-    color: '#1A73E8',
+    fontWeight: '700',
+    color: '#0F172A',
     marginBottom: 12,
-    paddingBottom: 6,
+    paddingBottom: 8,
     borderBottomWidth: 1,
-    borderColor: '#eef2f6'
+    borderColor: '#F1F5F9'
   },
   infoFieldRow: {
     flexDirection: 'row',
-    paddingVertical: 8,
+    paddingVertical: 9,
     borderBottomWidth: 1,
-    borderColor: '#f3f4f6',
+    borderColor: '#F1F5F9',
     alignItems: 'flex-start'
   },
   infoFieldLabel: {
-    width: 95,
+    width: 96,
     fontSize: 13,
-    fontWeight: 'bold',
-    color: '#555',
-    paddingRight: 8
+    fontWeight: '600',
+    color: '#64748B',
+    paddingRight: 10
   },
   infoFieldValue: {
     flex: 1,
     fontSize: 14,
-    color: '#222',
-    lineHeight: 20
+    color: '#0F172A',
+    lineHeight: 21
+  },
+
+  // --- 모던 입력창 ---
+  fieldLabel: { fontSize: 12, fontWeight: '700', color: '#475569', marginBottom: 6, marginLeft: 2 },
+  inputRowBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 10,
+    backgroundColor: '#F8FAFC',
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0'
+  },
+  input: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    borderRadius: 10,
+    backgroundColor: '#F8FAFC',
+    marginRight: 8,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    fontSize: 15,
+    color: '#0F172A',
+    minHeight: 44
   },
   textAreaInput: {
     borderWidth: 1,
-    borderColor: '#ccc',
-    borderRadius: 8,
-    backgroundColor: '#f9f9f9',
-    padding: 10,
+    borderColor: '#CBD5E1',
+    borderRadius: 10,
+    backgroundColor: '#F8FAFC',
+    paddingHorizontal: 13,
+    paddingVertical: 11,
     fontSize: 14,
-    color: '#222',
-    minHeight: 74,
+    color: '#0F172A',
+    minHeight: 78,
     textAlignVertical: 'top',
     marginBottom: 12
   },
-  // 전체 대진표 현황(조별 요약 표) 스타일
+
+  // --- 전체 대진표 현황(조별 요약 표) ---
   groupTableContainer: {
-    backgroundColor: '#fff',
-    borderRadius: 12,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
     borderWidth: 1,
-    borderColor: '#d2e3fc',
+    borderColor: '#E2E8F0',
     overflow: 'hidden',
-    marginBottom: 16
+    marginBottom: 16,
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.04,
+    shadowRadius: 8,
+    elevation: 2
   },
   groupTableRow: {
     flexDirection: 'row',
     borderBottomWidth: 1,
-    borderColor: '#e8eef7',
+    borderColor: '#F1F5F9',
     alignItems: 'stretch'
   },
   groupTableCellGroup: {
-    width: 78,
-    backgroundColor: '#eef4fd',
-    paddingVertical: 12,
+    width: 82,
+    backgroundColor: '#EFF6FF',
+    paddingVertical: 14,
     paddingHorizontal: 8,
     justifyContent: 'center',
     alignItems: 'center',
     borderRightWidth: 1,
-    borderColor: '#d2e3fc'
+    borderColor: '#E2E8F0'
   },
   groupTableCellPlayers: {
     flex: 1,
-    paddingVertical: 12,
-    paddingHorizontal: 12,
+    paddingVertical: 13,
+    paddingHorizontal: 14,
     justifyContent: 'center',
-    backgroundColor: '#fff'
+    backgroundColor: '#FFFFFF'
   },
-  // 신청 상태 배지 스타일
+
+  // --- 상태 배지 ---
   statusBadgePending: {
-    backgroundColor: '#FFF8E1',
-    borderColor: '#FFE082',
+    backgroundColor: '#FFFBEB',
+    borderColor: '#FDE68A',
     borderWidth: 1,
-    paddingHorizontal: 8,
+    paddingHorizontal: 9,
     paddingVertical: 3,
-    borderRadius: 12
+    borderRadius: 999
   },
   statusBadgeApproved: {
-    backgroundColor: '#EAF3DE',
-    borderColor: '#81C784',
+    backgroundColor: '#ECFDF5',
+    borderColor: '#A7F3D0',
     borderWidth: 1,
-    paddingHorizontal: 8,
+    paddingHorizontal: 9,
     paddingVertical: 3,
-    borderRadius: 12
+    borderRadius: 999
   },
   statusBadgeRejected: {
-    backgroundColor: '#FDECEA',
-    borderColor: '#F5C2C7',
+    backgroundColor: '#FEF2F2',
+    borderColor: '#FECACA',
     borderWidth: 1,
-    paddingHorizontal: 8,
+    paddingHorizontal: 9,
     paddingVertical: 3,
-    borderRadius: 12
+    borderRadius: 999
   },
-  fieldLabel: { fontSize: 13, fontWeight: 'bold', color: '#333', marginBottom: 6, marginLeft: 2 },
-  inputRowBox: { flexDirection: 'row', marginBottom: 10, backgroundColor: '#f5f5f5', padding: 10, borderRadius: 8 },
-  input: {
-    flex: 1,
-    borderBottomWidth: 2,
-    borderColor: '#1A73E8',
-    marginRight: 8,
-    padding: 8,
-    fontSize: 15,
-    color: '#333',
-    minHeight: 42
+  statusBadgeClosed: {
+    backgroundColor: '#1E293B',
+    borderColor: '#0F172A',
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: 999
   },
-  addBtn: { backgroundColor: '#1A73E8', paddingHorizontal: 15, justifyContent: 'center', alignItems: 'center', borderRadius: 8, minHeight: 42 },
-  addBtnText: { color: '#fff', fontWeight: 'bold', fontSize: 13 },
+  closedBannerBar: {
+    backgroundColor: '#1E293B',
+    paddingVertical: 7,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  podiumRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 11,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    backgroundColor: '#F8FAFC',
+    marginBottom: 8
+  },
+
+  // --- 버튼 · 태그 · 라디오 ---
+  addBtn: {
+    backgroundColor: '#2563EB',
+    paddingHorizontal: 16,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderRadius: 10,
+    minHeight: 44
+  },
+  addBtnText: { color: '#FFFFFF', fontWeight: '700', fontSize: 13 },
   tagWrap: { flexDirection: 'row', flexWrap: 'wrap' },
   tag: {
-    backgroundColor: '#eef2f6',
-    padding: 10,
-    borderRadius: 20,
-    marginRight: 8,
-    marginBottom: 8,
+    backgroundColor: '#EFF6FF',
+    paddingVertical: 7,
+    paddingHorizontal: 12,
+    borderRadius: 999,
+    marginRight: 7,
+    marginBottom: 7,
     borderWidth: 1,
-    borderColor: '#d1e3f8'
+    borderColor: '#BFDBFE'
   },
   inactiveTag: {
-    backgroundColor: '#fff',
-    padding: 10,
-    borderRadius: 20,
-    marginRight: 8,
-    marginBottom: 8,
+    backgroundColor: '#FFFFFF',
+    paddingVertical: 7,
+    paddingHorizontal: 12,
+    borderRadius: 999,
+    marginRight: 7,
+    marginBottom: 7,
     borderWidth: 1,
-    borderColor: '#ccc',
+    borderColor: '#CBD5E1',
     borderStyle: 'dashed'
   },
-  sectionTitle: { fontSize: 16, fontWeight: 'bold', marginBottom: 10, color: '#1A73E8' },
-  infoText: { fontSize: 13, color: '#666', marginBottom: 10 },
-  radioGroup: { flexDirection: 'row', marginBottom: 15 },
+  sectionTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    marginBottom: 10,
+    color: '#0F172A',
+    letterSpacing: -0.2
+  },
+  infoText: { fontSize: 13, color: '#64748B', marginBottom: 12, lineHeight: 19 },
+  radioGroup: { flexDirection: 'row', marginBottom: 14, gap: 8 },
   radioBtn: {
     flex: 1,
-    paddingVertical: 12,
+    paddingVertical: 11,
+    paddingHorizontal: 8,
     borderWidth: 1,
-    borderColor: '#ccc',
+    borderColor: '#CBD5E1',
     alignItems: 'center',
-    marginHorizontal: 5,
-    borderRadius: 8,
-    backgroundColor: '#f9f9f9'
+    justifyContent: 'center',
+    borderRadius: 10,
+    backgroundColor: '#F8FAFC'
   },
-  radioBtnActive: { borderColor: '#1A73E8', backgroundColor: '#eef2f6' },
-  radioText: { fontSize: 13, color: '#555', fontWeight: 'bold' },
-  radioTextActive: { color: '#1A73E8' },
-  seedRow: { marginBottom: 14, paddingBottom: 10, borderBottomWidth: 1, borderColor: '#eee' },
-  seedLabel: { fontSize: 14, marginBottom: 8, color: '#333', fontWeight: '600' },
+  radioBtnActive: { borderColor: '#2563EB', backgroundColor: '#EFF6FF' },
+  radioText: { fontSize: 13, color: '#64748B', fontWeight: '600' },
+  radioTextActive: { color: '#1D4ED8', fontWeight: '700' },
+  seedRow: { marginBottom: 14, paddingBottom: 10, borderBottomWidth: 1, borderColor: '#F1F5F9' },
+  seedLabel: { fontSize: 13, marginBottom: 8, color: '#334155', fontWeight: '700' },
   smallTag: {
-    backgroundColor: '#f0f0f0',
-    paddingVertical: 8,
+    backgroundColor: '#F8FAFC',
+    paddingVertical: 7,
     paddingHorizontal: 12,
-    borderRadius: 20,
-    marginRight: 8,
+    borderRadius: 999,
+    marginRight: 7,
     borderWidth: 1,
-    borderColor: '#ddd'
+    borderColor: '#E2E8F0'
   },
-  genBtn: { backgroundColor: '#1A73E8', padding: 15, borderRadius: 8, alignItems: 'center', justifyContent: 'center', elevation: 2 },
-  genBtnText: { color: '#fff', fontWeight: 'bold', fontSize: 16 },
-  modalBg: { flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center' },
-  modalBox: { width: '90%', maxWidth: 460, backgroundColor: '#fff', padding: 24, borderRadius: 15, alignItems: 'stretch' },
-  winnerBtn: { backgroundColor: '#1A73E8', padding: 15, borderRadius: 10, width: '45%', alignItems: 'center' },
-  winnerBtnText: { color: '#fff', fontWeight: 'bold', fontSize: 16 },
-  bracketBoard: { backgroundColor: '#ffffff', minHeight: 650, padding: 15, alignSelf: 'flex-start' },
-  roundColumn: { width: 140, marginRight: 35, alignItems: 'center' },
+  genBtn: {
+    backgroundColor: '#2563EB',
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#2563EB',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.16,
+    shadowRadius: 6,
+    elevation: 2
+  },
+  genBtnText: { color: '#FFFFFF', fontWeight: '700', fontSize: 15 },
+
+  // --- 모달 ---
+  modalBg: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.55)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 16
+  },
+  modalBox: {
+    width: '100%',
+    maxWidth: 460,
+    backgroundColor: '#FFFFFF',
+    padding: 22,
+    borderRadius: 20,
+    alignItems: 'stretch',
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 10 },
+    shadowOpacity: 0.18,
+    shadowRadius: 24,
+    elevation: 8
+  },
+  winnerBtn: {
+    backgroundColor: '#2563EB',
+    paddingVertical: 15,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    width: '46%',
+    alignItems: 'center'
+  },
+  winnerBtnText: { color: '#FFFFFF', fontWeight: '700', fontSize: 16 },
+
+  // --- 토너먼트 대진표 ---
+  bracketBoard: {
+    backgroundColor: '#FFFFFF',
+    minHeight: 620,
+    padding: 20,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    alignSelf: 'flex-start',
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.04,
+    shadowRadius: 8,
+    elevation: 2
+  },
+  roundColumn: { width: 152, marginRight: 36, alignItems: 'center' },
   roundTitle: {
-    fontSize: 14,
-    fontWeight: 'bold',
-    color: '#1A73E8',
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#1D4ED8',
     marginBottom: 18,
-    backgroundColor: '#eef2f6',
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: '#DBEAFE',
     paddingHorizontal: 14,
     paddingVertical: 5,
-    borderRadius: 15
+    borderRadius: 999
   },
   matchesColumn: { flex: 1, justifyContent: 'space-around', width: '100%' },
   matchWrapper: { flexDirection: 'row', alignItems: 'center', marginVertical: 10 },
   treeMatchCard: {
-    backgroundColor: '#fff',
-    width: 130,
-    borderRadius: 8,
+    backgroundColor: '#FFFFFF',
+    width: 144,
+    borderRadius: 10,
     borderWidth: 1,
-    borderColor: '#ccc',
+    borderColor: '#CBD5E1',
     overflow: 'hidden',
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.05,
+    shadowRadius: 4,
     elevation: 2
   },
-  playerSlot: { paddingVertical: 8, paddingHorizontal: 5, alignItems: 'center', backgroundColor: '#fdfdfd' },
-  winnerSlot: { backgroundColor: '#34A853' },
-  treeDivider: { height: 1, backgroundColor: '#eee', width: '100%' },
-  treePlayerText: { fontSize: 13, color: '#333' },
-  connectorLine: { height: 2, width: 35, backgroundColor: '#ccc', position: 'absolute', right: -35 },
-  leagueSection: { padding: 15, backgroundColor: '#fff', borderBottomWidth: 1, borderColor: '#eee' },
-  captureTitle: { fontSize: 18, fontWeight: 'bold', textAlign: 'center', marginBottom: 20, color: '#333' },
-  gridContainer: { paddingHorizontal: 15, width: '100%' },
+  playerSlot: {
+    flexDirection: 'row',
+    paddingVertical: 8,
+    paddingHorizontal: 9,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#FFFFFF'
+  },
+  winnerSlot: { backgroundColor: '#059669' },
+  treeDivider: { height: 1, backgroundColor: '#E2E8F0', width: '100%' },
+  treePlayerText: { flex: 1, fontSize: 13, color: '#0F172A', fontWeight: '500', textAlign: 'center' },
+  treeScoreBadge: {
+    minWidth: 20,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 6,
+    backgroundColor: '#F1F5F9',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: 6
+  },
+  treeScoreBadgeWinner: {
+    backgroundColor: 'rgba(255, 255, 255, 0.24)'
+  },
+  treeScoreText: { fontSize: 11, fontWeight: '800', color: '#475569' },
+  treeScoreTextWinner: { color: '#FFFFFF' },
+  connectorLine: { height: 2, width: 36, backgroundColor: '#CBD5E1', position: 'absolute', right: -36 },
+
+  // --- 리그전 현황판 & 순위표 & 경기 카드 ---
+  leagueSection: {
+    padding: 16,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    margin: 14,
+    maxWidth: 960,
+    width: 'auto',
+    alignSelf: 'stretch'
+  },
+  captureTitle: {
+    fontSize: 17,
+    fontWeight: '800',
+    textAlign: 'center',
+    marginBottom: 16,
+    color: '#0F172A'
+  },
+  gridContainer: { width: '100%' },
   row: { flexDirection: 'row' },
   cell: {
-    width: 65,
-    height: 40,
+    width: 66,
+    height: 42,
     borderWidth: 0.5,
-    borderColor: '#ddd',
+    borderColor: '#E2E8F0',
     justifyContent: 'center',
     alignItems: 'center',
-    flexShrink: 0
+    flexShrink: 0,
+    backgroundColor: '#FFFFFF'
   },
-  headerCell: { backgroundColor: '#f8f9fa' },
-  headerText: { fontSize: 10, fontWeight: 'bold', textAlign: 'center' },
-  labelCell: { backgroundColor: '#f8f9fa', paddingHorizontal: 2 },
-  labelText: { fontSize: 11, fontWeight: 'bold', textAlign: 'center' },
-  gridScore: { fontSize: 13, fontWeight: 'bold', color: '#1A73E8' },
-  rankSection: { padding: 15, marginTop: 10 },
-  rankRow: { flexDirection: 'row', paddingVertical: 10, borderBottomWidth: 0.5, borderColor: '#eee', alignItems: 'center' },
+  headerCell: { backgroundColor: '#F8FAFC' },
+  headerText: { fontSize: 11, fontWeight: '700', color: '#334155', textAlign: 'center' },
+  labelCell: { backgroundColor: '#F8FAFC', paddingHorizontal: 4 },
+  labelText: { fontSize: 11, fontWeight: '700', color: '#0F172A', textAlign: 'center' },
+  gridScore: { fontSize: 14, fontWeight: '700', color: '#2563EB' },
+  rankSection: { padding: 16 },
+  rankRow: {
+    flexDirection: 'row',
+    paddingVertical: 11,
+    paddingHorizontal: 8,
+    borderBottomWidth: 1,
+    borderColor: '#F1F5F9',
+    alignItems: 'center',
+    borderRadius: 8
+  },
   leagueMatchCard: {
-    backgroundColor: '#fff',
-    marginHorizontal: 15,
-    marginBottom: 8,
-    padding: 15,
-    borderRadius: 10,
-    elevation: 1,
+    backgroundColor: '#FFFFFF',
+    marginBottom: 10,
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+    borderRadius: 14,
     borderWidth: 1,
-    borderColor: '#eee'
+    borderColor: '#E2E8F0',
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.04,
+    shadowRadius: 5,
+    elevation: 1
   },
-  matchInfo: { fontSize: 12, color: '#1A73E8', marginBottom: 10 },
-  leagueMatchPlayer: { flex: 1, textAlign: 'center', fontWeight: '600', fontSize: 15 },
+  matchInfo: { fontSize: 12, color: '#64748B', fontWeight: '600', marginBottom: 8 },
+  leagueMatchPlayer: { flex: 1, textAlign: 'center', fontWeight: '700', fontSize: 15, color: '#0F172A' },
   scoreControl: { flexDirection: 'row', alignItems: 'center' },
   scoreBtn: {
-    width: 28,
-    height: 28,
-    backgroundColor: '#f0f0f0',
-    borderRadius: 14,
+    width: 32,
+    height: 32,
+    backgroundColor: '#F1F5F9',
+    borderRadius: 10,
     justifyContent: 'center',
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: '#ddd'
+    borderColor: '#CBD5E1'
   },
-  scoreBtnText: { fontSize: 16, fontWeight: 'bold', color: '#555' },
+  scoreBtnText: { fontSize: 17, fontWeight: '700', color: '#334155' },
   scoreInput: {
-    width: 34,
+    width: 40,
+    height: 36,
     textAlign: 'center',
     fontSize: 18,
-    color: '#333',
-    fontWeight: 'bold',
+    color: '#0F172A',
+    fontWeight: '800',
     padding: 0,
-    marginHorizontal: 3,
-    borderBottomWidth: 1,
-    borderColor: '#1A73E8'
+    marginHorizontal: 5,
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+    borderRadius: 9,
+    backgroundColor: '#F8FAFC'
   },
   actionBtn: { justifyContent: 'center', alignItems: 'center' },
+
+  // --- 클럽 탭 & 선수 DB 카드 ---
   clubTabChip: {
+    paddingHorizontal: 13,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: '#F1F5F9',
+    borderWidth: 1,
+    borderColor: '#E2E8F0'
+  },
+  clubTabChipActive: { backgroundColor: '#2563EB', borderColor: '#2563EB' },
+  clubTab: {
     paddingHorizontal: 14,
     paddingVertical: 7,
-    borderRadius: 20,
-    backgroundColor: '#f0f0f0',
-    borderWidth: 1,
-    borderColor: '#ddd'
-  },
-  clubTabChipActive: { backgroundColor: '#1A73E8', borderColor: '#1A73E8' },
-  clubTab: {
-    paddingHorizontal: 16,
-    paddingVertical: 8,
     marginRight: 8,
-    borderRadius: 20,
-    backgroundColor: '#f0f0f0',
+    borderRadius: 999,
+    backgroundColor: '#FFFFFF',
     borderWidth: 1,
-    borderColor: '#ddd',
+    borderColor: '#E2E8F0',
     alignSelf: 'center'
   },
-  clubTabActive: { backgroundColor: '#1A73E8', borderColor: '#1A73E8' },
-  clubTabText: { fontSize: 13, fontWeight: 'bold', color: '#555' },
-  clubTabTextActive: { color: '#fff' },
+  clubTabActive: { backgroundColor: '#2563EB', borderColor: '#2563EB' },
+  clubTabText: { fontSize: 13, fontWeight: '600', color: '#475569' },
+  clubTabTextActive: { color: '#FFFFFF', fontWeight: '700' },
   addingToClubHint: {
-    fontSize: 13,
-    color: '#34A853',
-    fontWeight: 'bold',
-    marginBottom: 12,
-    backgroundColor: '#EAF3DE',
-    padding: 10,
-    borderRadius: 8,
-    textAlign: 'center'
+    fontSize: 12,
+    color: '#64748B',
+    fontWeight: '500',
+    marginBottom: 10,
+    paddingHorizontal: 2
   },
   playerDbCard: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: '#fff',
-    paddingVertical: 11,
-    paddingHorizontal: 12,
-    borderRadius: 10,
+    backgroundColor: '#FFFFFF',
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: 12,
     marginBottom: 8,
     borderWidth: 1,
-    borderColor: '#e6e6e6'
+    borderColor: '#E2E8F0'
   },
   teamBadge: {
-    backgroundColor: '#f3e8fd',
+    backgroundColor: '#F3E8FF',
     paddingVertical: 2,
     paddingHorizontal: 7,
     borderRadius: 6,
-    marginRight: 6
+    marginRight: 4
   },
   ratingSecretBadge: {
-    backgroundColor: '#FFF3E0',
+    backgroundColor: '#FFF7ED',
     borderWidth: 1,
-    borderColor: '#FFB74D',
+    borderColor: '#FDBA74',
     paddingVertical: 2,
     paddingHorizontal: 7,
     borderRadius: 6,
-    marginRight: 6
+    marginRight: 4
   },
-  exportListItem: { paddingVertical: 15, borderBottomWidth: 1, borderColor: '#eee' },
-  exportListText: { fontSize: 16, color: '#333', fontWeight: '500' },
-  sortBtn: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 15, borderWidth: 1, borderColor: '#ddd', marginLeft: 5 },
-  sortBtnText: { fontSize: 11, color: '#555', fontWeight: 'bold' },
-  sessionTabContainer: { backgroundColor: '#fff', paddingVertical: 10, borderBottomWidth: 1, borderColor: '#ddd' },
+  exportListItem: { paddingVertical: 14, borderBottomWidth: 1, borderColor: '#F1F5F9' },
+  exportListText: { fontSize: 15, color: '#0F172A', fontWeight: '600' },
+  sortBtn: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    backgroundColor: '#FFFFFF',
+    marginLeft: 4
+  },
+  sortBtnText: { fontSize: 11, color: '#475569', fontWeight: '600' },
+
+  // --- 조/부서 탭 & 컨트롤 스트립 ---
+  sessionTabContainer: {
+    backgroundColor: '#FFFFFF',
+    paddingVertical: 9,
+    borderBottomWidth: 1,
+    borderColor: '#E2E8F0'
+  },
   sessionTab: {
-    paddingVertical: 8,
-    paddingHorizontal: 18,
-    borderRadius: 20,
-    backgroundColor: '#f0f0f0',
-    marginRight: 10,
+    paddingVertical: 7,
+    paddingHorizontal: 15,
+    borderRadius: 999,
+    backgroundColor: '#F1F5F9',
+    marginRight: 8,
     borderWidth: 1,
-    borderColor: '#ccc'
+    borderColor: '#E2E8F0'
   },
-  sessionTabActive: { backgroundColor: '#1A73E8', borderColor: '#1A73E8' },
-  sessionTabText: { fontSize: 14, fontWeight: 'bold', color: '#555' },
-  sessionTabTextActive: { color: '#fff' },
+  sessionTabActive: { backgroundColor: '#2563EB', borderColor: '#2563EB' },
+  sessionTabText: { fontSize: 13, fontWeight: '600', color: '#475569' },
+  sessionTabTextActive: { color: '#FFFFFF', fontWeight: '700' },
   sessionTabAdd: {
-    paddingVertical: 8,
-    paddingHorizontal: 14,
-    borderRadius: 20,
-    backgroundColor: '#eef2f6',
+    paddingVertical: 7,
+    paddingHorizontal: 13,
+    borderRadius: 999,
+    backgroundColor: '#EFF6FF',
     borderWidth: 1,
-    borderColor: '#1A73E8',
+    borderColor: '#93C5FD',
     borderStyle: 'dashed',
     justifyContent: 'center'
   },
-  sessionTabAddText: { color: '#1A73E8', fontWeight: 'bold', fontSize: 13 },
+  sessionTabAddText: { color: '#2563EB', fontWeight: '700', fontSize: 12 },
   summaryBtn: {
-    paddingVertical: 8,
-    paddingHorizontal: 14,
-    borderRadius: 20,
-    backgroundColor: '#FBE9E7',
+    paddingVertical: 7,
+    paddingHorizontal: 13,
+    borderRadius: 999,
+    backgroundColor: '#FFF7ED',
     borderWidth: 1,
-    borderColor: '#FF7043',
-    marginLeft: 12,
+    borderColor: '#FDBA74',
+    marginLeft: 8,
     justifyContent: 'center'
   },
-  summaryBtnText: { color: '#D84315', fontWeight: 'bold', fontSize: 13 },
-  saveGroupBtn: { backgroundColor: '#1A73E8', paddingVertical: 8, paddingHorizontal: 12, borderRadius: 20, elevation: 1 },
-  saveGroupBtnText: { color: '#fff', fontSize: 12, fontWeight: 'bold' },
+  summaryBtnText: { color: '#C2410C', fontWeight: '700', fontSize: 12 },
+  operatorControlStrip: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    backgroundColor: '#FFFFFF',
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    borderBottomWidth: 1,
+    borderColor: '#E2E8F0'
+  },
+  saveGroupBtn: {
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+    paddingVertical: 7,
+    paddingHorizontal: 12,
+    borderRadius: 999
+  },
+  saveGroupBtnText: { color: '#1D4ED8', fontSize: 12, fontWeight: '700' },
   groupRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#f9f9f9',
+    backgroundColor: '#F8FAFC',
     padding: 12,
-    borderRadius: 8,
+    borderRadius: 10,
     marginBottom: 8,
     borderWidth: 1,
-    borderColor: '#eee'
+    borderColor: '#E2E8F0'
   },
-  groupName: { width: 70, fontWeight: 'bold', color: '#1A73E8', fontSize: 13 },
-  groupPlayers: { flex: 1, fontSize: 12, color: '#555', paddingRight: 10 },
+  groupName: { width: 70, fontWeight: '700', color: '#2563EB', fontSize: 13 },
+  groupPlayers: { flex: 1, fontSize: 12, color: '#475569', paddingRight: 10 },
   groupActionBtnWrap: { flexDirection: 'row' },
-  groupLoadBtn: { backgroundColor: '#34A853', paddingVertical: 6, paddingHorizontal: 10, borderRadius: 5, marginRight: 5 },
-  groupDelBtn: { backgroundColor: '#EA4335', paddingVertical: 6, paddingHorizontal: 10, borderRadius: 5 },
-  groupActionText: { color: '#fff', fontSize: 11, fontWeight: 'bold' },
+  groupLoadBtn: { backgroundColor: '#059669', paddingVertical: 6, paddingHorizontal: 10, borderRadius: 7, marginRight: 6 },
+  groupDelBtn: { backgroundColor: '#EF4444', paddingVertical: 6, paddingHorizontal: 10, borderRadius: 7 },
+  groupActionText: { color: '#FFFFFF', fontSize: 11, fontWeight: '700' },
   actionBtn3: {
     flex: 1,
-    paddingVertical: 14,
-    borderRadius: 10,
+    paddingVertical: 12,
+    borderRadius: 11,
     alignItems: 'center',
-    justifyContent: 'center',
-    elevation: 2
+    justifyContent: 'center'
   },
-  actionBtn3Text: { color: '#fff', fontWeight: 'bold', fontSize: 13 }
+  actionBtn3Text: { color: '#FFFFFF', fontWeight: '700', fontSize: 13 }
 });

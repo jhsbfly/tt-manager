@@ -34,7 +34,10 @@ import {
   toSafeDocId,
   secondaryAuth,
   DEFAULT_CLUB_KEY,
+  normalizeName,
   normalizePlayerRecord,
+  extractPhoneLast4,
+  canPlayerScoreMatch,
   sortPlayers,
   createDefaultTourneyDetails,
   sortTournamentsByLatest,
@@ -64,7 +67,8 @@ import {
   TournamentFormModal,
   TournamentOverviewScreen,
   TournamentRegistrationScreen,
-  TournamentBracketOverviewScreen
+  TournamentBracketOverviewScreen,
+  TournamentResultsScreen
 } from './tournamentInfoScreens';
 
 export default function App() {
@@ -83,16 +87,26 @@ export default function App() {
     [lang]
   );
 
-  // 2. 사용자 인증 및 등급(superAdmin | admin | scorer | spectator)
+  // 2. 사용자 인증 및 등급(superAdmin | admin | scorer | spectator) + 선수 간편 진행자(PIN)
   const [currentUser, setCurrentUser] = useState(null);
   const [userRole, setUserRole] = useState('spectator');
   const [userProfileName, setUserProfileName] = useState('');
+  // playerScorer: { name, scope: 'all' | 'own', source: 'playerDb' | 'registration' | 'playerDbSelf', tournamentId }
+  const [playerScorer, setPlayerScorer] = useState(null);
 
-  // 로그인 모달 상태
+  // 로그인 모달 상태 (운영자 이메일 로그인 + 선수 간편 PIN 인증 공용)
   const [loginModalVisible, setLoginModalVisible] = useState(false);
+  const [loginMode, setLoginMode] = useState('player'); // 'player' | 'staff'
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
+  const [playerLoginName, setPlayerLoginName] = useState('');
+  const [playerLoginPin, setPlayerLoginPin] = useState('');
+
+  const openLoginModal = useCallback((mode = 'staff') => {
+    setLoginMode(mode);
+    setLoginModalVisible(true);
+  }, []);
 
   // 최고 관리자 전용 계정·권한 관리 모달 상태
   const [roleModalVisible, setRoleModalVisible] = useState(false);
@@ -100,6 +114,7 @@ export default function App() {
   const [newStaffEmail, setNewStaffEmail] = useState('');
   const [newStaffPassword, setNewStaffPassword] = useState('');
   const [newStaffName, setNewStaffName] = useState('');
+  const [newStaffPhone, setNewStaffPhone] = useState('');
   const [newStaffRole, setNewStaffRole] = useState('admin'); // 'admin' | 'scorer'
   const [creatingStaff, setCreatingStaff] = useState(false);
 
@@ -132,7 +147,9 @@ export default function App() {
     (currentUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() ||
       userRole === 'superAdmin');
   const isAdmin = isSuperAdmin || userRole === 'admin';
-  const isScorer = !isAdmin && userRole === 'scorer';
+  const isStaffScorer = !isAdmin && userRole === 'scorer';
+  const isPlayerScorer = !isAdmin && !isStaffScorer && Boolean(playerScorer?.name);
+  const isScorer = isStaffScorer || isPlayerScorer;
 
   // =========================================================
   // Firebase Auth 상태 감지 및 사용자 등급 구독
@@ -150,6 +167,8 @@ export default function App() {
         setUserProfileName('');
         return;
       }
+      // 스태프/운영자 로그인 시 기존 선수 간편인증 세션 초기화
+      setPlayerScorer(null);
       if (user.email && user.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()) {
         setUserRole('superAdmin');
         setUserProfileName('');
@@ -333,6 +352,51 @@ export default function App() {
     [tournaments, selectedTournamentId]
   );
 
+  const isTournamentClosed = Boolean(activeTournament?.isClosed);
+
+  const allowLeagueSelfScore =
+    activeTournament?.details?.allowLeagueSelfScore ??
+    (activeTournament?.details?.allowPlayerSelfScore !== false);
+  const allowTourneySelfScore =
+    activeTournament?.details?.allowTourneySelfScore ??
+    (activeTournament?.details?.allowPlayerSelfScore !== false);
+  const activeTournamentAllowSelfScore = allowLeagueSelfScore || allowTourneySelfScore;
+
+  const canScoreMatch = useCallback(
+    (match, stage = 'any') =>
+      canPlayerScoreMatch(
+        match,
+        {
+          isAdmin,
+          isStaffScorer,
+          playerScorer,
+          isTournamentClosed,
+          activeTourneyId: activeTournament?.id || null,
+          activeTournamentAllowSelfScore,
+          allowLeagueSelfScore,
+          allowTourneySelfScore
+        },
+        stage
+      ),
+    [
+      isAdmin,
+      isStaffScorer,
+      playerScorer,
+      isTournamentClosed,
+      activeTournament?.id,
+      activeTournamentAllowSelfScore,
+      allowLeagueSelfScore,
+      allowTourneySelfScore
+    ]
+  );
+
+  const scorerDisplayName = useMemo(() => {
+    if (isAdmin) return userProfileName || t('roleAdminShort');
+    if (isStaffScorer) return userProfileName || t('roleScorerShort');
+    if (isPlayerScorer) return playerScorer.name;
+    return '';
+  }, [isAdmin, isStaffScorer, isPlayerScorer, userProfileName, playerScorer, t]);
+
   // 선수 DB에서 이름/부수/클럽 수정 시 전체 대회 대진표 및 참가 명단에도 자동 반영
   const handleRenameGlobalPlayer = useCallback(
     async (oldName, newName, newClub) => {
@@ -345,7 +409,12 @@ export default function App() {
       };
       const replaceName = (str) => (isTargetPlayer(str) ? newName : str);
 
+      if (playerScorer?.name && isTargetPlayer(playerScorer.name)) {
+        setPlayerScorer((prev) => (prev ? { ...prev, name: newName } : prev));
+      }
+
       for (const tourney of tournaments) {
+        if (tourney.isClosed) continue;
         let changed = false;
 
         const updatedLeague = (tourney.leagueSessions || []).map((g) => {
@@ -464,7 +533,7 @@ export default function App() {
         }
       }
     },
-    [tournaments]
+    [tournaments, playerScorer?.name]
   );
 
   // =========================================================
@@ -505,6 +574,10 @@ export default function App() {
 
   const handleDeleteTournament = (tourney) => {
     if (!isAdmin) return;
+    if (tourney?.isClosed && !isSuperAdmin) {
+      showNotice(t('notice'), t('tourneyClosedNotice'));
+      return;
+    }
     confirmAction(
       t('deleteTourneyTitle'),
       t('deleteTourneyMsg', { name: tourney.name }),
@@ -537,6 +610,10 @@ export default function App() {
 
   const handleUpdateTournamentInfo = async ({ name, details }) => {
     if (!activeTournament || !isAdmin) return false;
+    if (activeTournament.isClosed) {
+      showNotice(t('notice'), t('tourneyClosedNotice'));
+      return false;
+    }
     setSyncStatus('saving');
     try {
       await updateDoc(doc(db, 'tournaments', activeTournament.id), {
@@ -558,6 +635,10 @@ export default function App() {
 
   const handleUpdateRegistrations = async (nextRegistrationsOrUpdater) => {
     if (!activeTournament) return false;
+    if (activeTournament.isClosed) {
+      showNotice(t('notice'), t('tourneyClosedNotice'));
+      return false;
+    }
     setSyncStatus('saving');
     try {
       const tourneyRef = doc(db, 'tournaments', activeTournament.id);
@@ -565,7 +646,7 @@ export default function App() {
         let aborted = false;
         await runTransaction(db, async (tx) => {
           const snap = await tx.get(tourneyRef);
-          if (!snap.exists()) {
+          if (!snap.exists() || snap.data()?.isClosed) {
             aborted = true;
             return;
           }
@@ -599,7 +680,7 @@ export default function App() {
 
   const handleUpdateLeagueSessions = useCallback(
     async (updater) => {
-      if (!activeTournament) return;
+      if (!activeTournament || activeTournament.isClosed) return;
       const current = activeTournament.leagueSessions || createDefaultLeagueSessions();
       const next = typeof updater === 'function' ? updater(current) : updater;
       setSyncStatus('saving');
@@ -618,7 +699,7 @@ export default function App() {
 
   const handleUpdateTourneySessions = useCallback(
     async (updater) => {
-      if (!activeTournament) return;
+      if (!activeTournament || activeTournament.isClosed) return;
       const current = activeTournament.tourneySessions || createDefaultTourneySessions(t);
       const next = typeof updater === 'function' ? updater(current) : updater;
       setSyncStatus('saving');
@@ -637,7 +718,7 @@ export default function App() {
 
   const handleUpdateRankingSystem = useCallback(
     async (nextSystem) => {
-      if (!activeTournament) return;
+      if (!activeTournament || activeTournament.isClosed) return;
       try {
         await updateDoc(doc(db, 'tournaments', activeTournament.id), {
           rankingSystem: nextSystem,
@@ -650,7 +731,7 @@ export default function App() {
 
   const handleUpdateSavedBrackets = useCallback(
     async (updater) => {
-      if (!activeTournament) return;
+      if (!activeTournament || activeTournament.isClosed) return;
       const current = activeTournament.savedBrackets || [];
       const next = typeof updater === 'function' ? updater(current) : updater;
       try {
@@ -663,33 +744,118 @@ export default function App() {
     [activeTournament]
   );
 
-  // 리그 개별 경기 점수 원자적 업데이트 (Firestore 트랜잭션으로 다중 진행자 동시 입력 충돌 방지)
+  // 운영자 전용: 리그전/토너먼트 참가자 전체 본인 경기 진행자 권한 ON/OFF 실시간 토글
+  const handleToggleSelfScorePermission = useCallback(
+    async (stage) => {
+      if (!isAdmin || !activeTournament?.id || activeTournament.isClosed) return;
+      const d = {
+        ...createDefaultTourneyDetails(),
+        ...(activeTournament.details || {})
+      };
+      const curLeague = d.allowLeagueSelfScore ?? (d.allowPlayerSelfScore !== false);
+      const curTourney = d.allowTourneySelfScore ?? (d.allowPlayerSelfScore !== false);
+      const nextLeague = stage === 'league' ? !curLeague : curLeague;
+      const nextTourney = stage === 'tournament' ? !curTourney : curTourney;
+      const nextOverall = nextLeague || nextTourney;
+
+      setSyncStatus('saving');
+      try {
+        await updateDoc(doc(db, 'tournaments', activeTournament.id), {
+          details: {
+            ...d,
+            allowLeagueSelfScore: nextLeague,
+            allowTourneySelfScore: nextTourney,
+            allowPlayerSelfScore: nextOverall
+          },
+          updatedAt: Date.now()
+        });
+        setSyncStatus('saved');
+      } catch (e) {
+        setSyncStatus('error');
+        showNotice(t('error'), t('tourneyInfoSaveErr', { msg: e?.message || '' }));
+      }
+    },
+    [isAdmin, activeTournament, t]
+  );
+
+  // 운영자 이상 전용: 최종 대회 종료 및 영구 잠금
+  const handleCloseTournament = useCallback(async () => {
+    if (!isAdmin || !activeTournament?.id || activeTournament.isClosed) return false;
+    setSyncStatus('saving');
+    try {
+      await updateDoc(doc(db, 'tournaments', activeTournament.id), {
+        isClosed: true,
+        closedAt: Date.now(),
+        closedBy: userProfileName || currentUser?.email || t('roleAdminShort'),
+        updatedAt: Date.now()
+      });
+      setSyncStatus('saved');
+      return true;
+    } catch (e) {
+      setSyncStatus('error');
+      showNotice(t('error'), t('closeTourneyErr', { msg: e?.message || '' }));
+      return false;
+    }
+  }, [isAdmin, activeTournament, userProfileName, currentUser?.email, t]);
+
+  // 최고 관리자 전용: 종료된 대회 잠금 해제
+  const handleReopenTournament = useCallback(async () => {
+    if (!isSuperAdmin || !activeTournament?.id || !activeTournament.isClosed) return false;
+    setSyncStatus('saving');
+    try {
+      await updateDoc(doc(db, 'tournaments', activeTournament.id), {
+        isClosed: false,
+        reopenedAt: Date.now(),
+        reopenedBy: userProfileName || currentUser?.email || t('superAdminName'),
+        updatedAt: Date.now()
+      });
+      setSyncStatus('saved');
+      return true;
+    } catch (e) {
+      setSyncStatus('error');
+      showNotice(t('error'), t('closeTourneyErr', { msg: e?.message || '' }));
+      return false;
+    }
+  }, [isSuperAdmin, activeTournament, userProfileName, currentUser?.email, t]);
+
+  // 리그 개별 경기 점수 원자적 업데이트 (Firestore 트랜잭션 + 경기별 권한 검증 + 입력자 기록)
   const handleUpdateLeagueMatchScore = useCallback(
     async (sessionId, matchId, s1, s2) => {
       const tourneyId = activeTournament?.id;
-      if (!tourneyId) return;
+      if (!tourneyId || activeTournament?.isClosed) return;
       setSyncStatus('saving');
       try {
         const tourneyRef = doc(db, 'tournaments', tourneyId);
+        let denied = false;
         await runTransaction(db, async (tx) => {
           const snap = await tx.get(tourneyRef);
           if (!snap.exists()) return;
           const data = snap.data();
+          if (data.isClosed) {
+            denied = true;
+            return;
+          }
           const current = Array.isArray(data.leagueSessions) ? data.leagueSessions : [];
           const next = current.map((session) => {
             if (session.id !== sessionId) return session;
-            const nextMatches = (session.matches || []).map((m) =>
-              m.id === matchId
-                ? {
-                    ...m,
-                    s1: String(s1 ?? ''),
-                    s2: String(s2 ?? ''),
-                    completed: String(s1 ?? '') !== '' || String(s2 ?? '') !== ''
-                  }
-                : m
-            );
+            const nextMatches = (session.matches || []).map((m) => {
+              if (m.id !== matchId) return m;
+              if (!canScoreMatch(m, 'league')) {
+                denied = true;
+                return m;
+              }
+              return {
+                ...m,
+                s1: String(s1 ?? ''),
+                s2: String(s2 ?? ''),
+                completed: String(s1 ?? '') !== '' || String(s2 ?? '') !== '',
+                lastScoredBy: scorerDisplayName || '',
+                lastScoredAt: Date.now()
+              };
+            });
             return { ...session, matches: nextMatches };
           });
+          if (denied) return;
           tx.update(tourneyRef, {
             leagueSessions: next,
             updatedAt: Date.now()
@@ -698,9 +864,12 @@ export default function App() {
         setSyncStatus('saved');
       } catch (e) {
         setSyncStatus('error');
+        if (e?.code === 'permission-denied') {
+          showNotice(t('error'), t('firestorePermErr'));
+        }
       }
     },
-    [activeTournament?.id]
+    [activeTournament?.id, canScoreMatch, scorerDisplayName, t]
   );
 
   // =========================================================
@@ -726,9 +895,130 @@ export default function App() {
     }
   };
 
+  const handlePlayerScorerLogin = () => {
+    const rawName = playerLoginName.trim();
+    const pin = playerLoginPin.replace(/[^0-9]/g, '').trim();
+    if (!rawName || pin.length !== 4) {
+      showNotice(t('inputCheckTitle'), t('playerLoginEnterBoth'));
+      return;
+    }
+
+    const normInput = normalizeName(rawName);
+    const dbPlayer = (globalPlayers || []).find((p) => normalizeName(p.name) === normInput);
+
+    // 1순위: 공용 선수 DB에서 운영자가 지정한 진행자(isScorer === true)
+    if (dbPlayer && dbPlayer.isScorer) {
+      const dbPin = dbPlayer.scorerPin || extractPhoneLast4(dbPlayer.phone);
+      if (dbPin && dbPin === pin) {
+        const scope = dbPlayer.scorerScope === 'all' ? 'all' : 'own';
+        setPlayerScorer({
+          name: dbPlayer.name,
+          scope,
+          source: 'playerDb',
+          tournamentId: null
+        });
+        setLoginModalVisible(false);
+        setPlayerLoginName('');
+        setPlayerLoginPin('');
+        showNotice(
+          t('playerLoginSuccessTitle'),
+          scope === 'all'
+            ? t('playerLoginSuccessAll', { name: dbPlayer.name })
+            : t('playerLoginSuccessOwn', { name: dbPlayer.name })
+        );
+        return;
+      }
+    }
+
+    // 2순위: 대회 참가 신청(registrations)의 4자리 PIN 또는 휴대폰 뒷 4자리 (본인 출전 경기만 입력)
+    const candidateTournaments = activeTournament ? [activeTournament] : tournaments;
+    let foundPendingName = null;
+
+    for (const tourney of candidateTournaments) {
+      const regs = Array.isArray(tourney.registrations) ? tourney.registrations : [];
+      const matched = regs.find((r) => {
+        if (r.status === 'rejected') return false;
+        if (normalizeName(r.name) !== normInput) return false;
+        const phoneLast4 = extractPhoneLast4(r.phone);
+        return r.pin === pin || (phoneLast4 && phoneLast4 === pin);
+      });
+      if (!matched) continue;
+
+      if (matched.status !== 'approved') {
+        foundPendingName = matched.name;
+        continue;
+      }
+      const tLeagueAllow =
+        tourney.details?.allowLeagueSelfScore ?? (tourney.details?.allowPlayerSelfScore !== false);
+      const tTourneyAllow =
+        tourney.details?.allowTourneySelfScore ?? (tourney.details?.allowPlayerSelfScore !== false);
+      if (!tLeagueAllow && !tTourneyAllow) {
+        showNotice(t('notice'), t('playerLoginDisabledMsg'));
+        return;
+      }
+
+      setPlayerScorer({
+        name: matched.name,
+        scope: 'own',
+        source: 'registration',
+        tournamentId: tourney.id
+      });
+      setLoginModalVisible(false);
+      setPlayerLoginName('');
+      setPlayerLoginPin('');
+      showNotice(
+        t('playerLoginSuccessTitle'),
+        t('playerLoginSuccessOwn', { name: matched.name })
+      );
+      return;
+    }
+
+    if (foundPendingName) {
+      showNotice(t('notice'), t('playerLoginPendingMsg', { name: foundPendingName }));
+      return;
+    }
+
+    // 3순위: 공용 선수 DB에 PIN 또는 휴대폰 번호가 등록된 선수 (본인 출전 경기만 입력)
+    if (dbPlayer) {
+      const phoneLast4 = extractPhoneLast4(dbPlayer.phone);
+      const pinMatches =
+        (dbPlayer.scorerPin && dbPlayer.scorerPin === pin) ||
+        (phoneLast4 && phoneLast4 === pin);
+      if (pinMatches) {
+        if (activeTournament && !allowLeagueSelfScore && !allowTourneySelfScore) {
+          showNotice(t('notice'), t('playerLoginDisabledMsg'));
+          return;
+        }
+        setPlayerScorer({
+          name: dbPlayer.name,
+          scope: 'own',
+          source: 'playerDbSelf',
+          tournamentId: null
+        });
+        setLoginModalVisible(false);
+        setPlayerLoginName('');
+        setPlayerLoginPin('');
+        showNotice(
+          t('playerLoginSuccessTitle'),
+          t('playerLoginSuccessOwn', { name: dbPlayer.name })
+        );
+        return;
+      }
+    }
+
+    showNotice(t('loginFailTitle'), t('playerLoginNotFoundMsg'));
+  };
+
+  const handlePlayerScorerLogout = useCallback(() => {
+    setPlayerScorer(null);
+  }, []);
+
   const handleLogout = async () => {
     try {
-      await signOut(auth);
+      setPlayerScorer(null);
+      if (currentUser) {
+        await signOut(auth);
+      }
       setLobbyScreen('lobby');
       setPlaySubView('hub');
     } catch (e) {}
@@ -748,6 +1038,7 @@ export default function App() {
       await setDoc(doc(db, 'users', cred.user.uid), {
         email,
         displayName: newStaffName.trim() || email.split('@')[0],
+        phone: newStaffPhone.trim(),
         role: newStaffRole,
         createdAt: Date.now()
       });
@@ -755,6 +1046,7 @@ export default function App() {
       setNewStaffEmail('');
       setNewStaffPassword('');
       setNewStaffName('');
+      setNewStaffPhone('');
       showNotice(
         t('staffCreatedTitle'),
         t('staffCreatedMsg', { email, role: newStaffRole === 'admin' ? t('roleAdminShort') : t('roleScorerShort') })
@@ -784,17 +1076,47 @@ export default function App() {
       userRole,
       isSuperAdmin,
       isAdmin,
+      isStaffScorer,
+      isPlayerScorer,
       isScorer,
-      canScore: isAdmin || isScorer,
+      playerScorer,
+      canScore: !isTournamentClosed && (isAdmin || isScorer),
+      canScoreMatch,
+      isTournamentClosed,
+      allowLeagueSelfScore,
+      allowTourneySelfScore,
+      scorerDisplayName,
+      openLoginModal,
+      logoutPlayerScorer: handlePlayerScorerLogout,
       activeTourneyId: activeTournament?.id || null
     }),
-    [currentUser, userRole, isSuperAdmin, isAdmin, isScorer, activeTournament?.id]
+    [
+      currentUser,
+      userRole,
+      isSuperAdmin,
+      isAdmin,
+      isStaffScorer,
+      isPlayerScorer,
+      isScorer,
+      playerScorer,
+      isTournamentClosed,
+      canScoreMatch,
+      allowLeagueSelfScore,
+      allowTourneySelfScore,
+      scorerDisplayName,
+      openLoginModal,
+      handlePlayerScorerLogout,
+      activeTournament?.id
+    ]
   );
 
   const tournamentContextValue = useMemo(
     () => ({
       activeTournament,
       tournament: activeTournament,
+      isTournamentClosed,
+      onCloseTournament: handleCloseTournament,
+      onReopenTournament: handleReopenTournament,
       globalPlayers,
       setGlobalPlayers: saveGlobalPlayers,
       globalClubs,
@@ -814,10 +1136,16 @@ export default function App() {
       setSavedBrackets: handleUpdateSavedBrackets,
       savedTemplates: activeTournament?.savedBrackets || [],
       updateSavedTemplates: handleUpdateSavedBrackets,
+      allowLeagueSelfScore,
+      allowTourneySelfScore,
+      toggleSelfScorePermission: handleToggleSelfScorePermission,
       syncStatus
     }),
     [
       activeTournament,
+      isTournamentClosed,
+      handleCloseTournament,
+      handleReopenTournament,
       globalPlayers,
       saveGlobalPlayers,
       globalClubs,
@@ -828,6 +1156,9 @@ export default function App() {
       handleUpdateTourneySessions,
       handleUpdateRankingSystem,
       handleUpdateSavedBrackets,
+      allowLeagueSelfScore,
+      allowTourneySelfScore,
+      handleToggleSelfScorePermission,
       syncStatus
     ]
   );
@@ -840,83 +1171,126 @@ export default function App() {
       ? t('superAdminBanner')
       : isAdmin
       ? t('adminBanner')
-      : isScorer
+      : isStaffScorer
       ? t('scorerBanner')
+      : isPlayerScorer
+      ? playerScorer.scope === 'all'
+        ? t('playerScorerAllBanner', { name: playerScorer.name })
+        : t('playerScorerOwnBanner', { name: playerScorer.name })
       : t('spectatorBanner');
 
     const badgeBg = isSuperAdmin
-      ? '#FFF8E1'
+      ? '#FFFBEB'
       : isAdmin
-      ? '#E8F0FE'
+      ? '#EFF6FF'
       : isScorer
-      ? '#E8F5E9'
-      : '#F5F5F5';
+      ? '#ECFDF5'
+      : '#F8FAFC';
     const badgeBorder = isSuperAdmin
-      ? '#FFE082'
+      ? '#FDE68A'
       : isAdmin
-      ? '#C6DAFC'
+      ? '#BFDBFE'
       : isScorer
-      ? '#A5D6A7'
-      : '#E0E0E0';
+      ? '#A7F3D0'
+      : '#E2E8F0';
+    const badgeTextColor = isSuperAdmin
+      ? '#B45309'
+      : isAdmin
+      ? '#1D4ED8'
+      : isScorer
+      ? '#047857'
+      : '#475569';
 
     return (
       <View style={styles.topAuthHeader}>
         <View
-          style={[
-            styles.adminInfoBadge,
-            { backgroundColor: badgeBg, borderColor: badgeBorder }
-          ]}
+          style={{
+            flexDirection: 'row',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            width: '100%',
+            maxWidth: 960,
+            alignSelf: 'center',
+            gap: 8
+          }}
         >
-          <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#333' }}>{roleText}</Text>
-        </View>
-
-        <View style={styles.headerActionGroup}>
-          <TouchableOpacity
-            style={styles.langSwitchBtnInline}
-            onPress={() => setLang((prev) => (prev === 'ko' ? 'en' : 'ko'))}
+          <View
+            style={[
+              styles.adminInfoBadge,
+              { backgroundColor: badgeBg, borderColor: badgeBorder }
+            ]}
           >
-            <Text style={styles.langSwitchText}>{t('langSwitch')}</Text>
-          </TouchableOpacity>
+            <Text style={{ fontSize: 12, fontWeight: '600', color: badgeTextColor }} numberOfLines={1}>
+              {roleText}
+            </Text>
+          </View>
 
-          {isSuperAdmin && (
+          <View style={styles.headerActionGroup}>
             <TouchableOpacity
-              style={[
-                styles.headerActionBtn,
-                { backgroundColor: '#FFF8E1', borderColor: '#FFB74D' }
-              ]}
-              onPress={() => setRoleModalVisible(true)}
+              style={styles.langSwitchBtnInline}
+              onPress={() => setLang((prev) => (prev === 'ko' ? 'en' : 'ko'))}
             >
-              <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#E65100' }}>
-                {t('roleManageBtn')}
-              </Text>
+              <Text style={styles.langSwitchText}>{t('langSwitch')}</Text>
             </TouchableOpacity>
-          )}
 
-          {currentUser ? (
-            <TouchableOpacity
-              style={[
-                styles.headerActionBtn,
-                { backgroundColor: '#FDECEA', borderColor: '#F5C2C7' }
-              ]}
-              onPress={handleLogout}
-            >
-              <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#D93025' }}>
-                {t('logoutBtn', { name: userProfileName || (isSuperAdmin ? t('superAdminName') : currentUser.email) })}
-              </Text>
-            </TouchableOpacity>
-          ) : (
-            <TouchableOpacity
-              style={[
-                styles.headerActionBtn,
-                { backgroundColor: '#1A73E8', borderColor: '#1A73E8' }
-              ]}
-              onPress={() => setLoginModalVisible(true)}
-            >
-              <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#fff' }}>
-                {t('adminLoginBtn')}
-              </Text>
-            </TouchableOpacity>
-          )}
+            {isSuperAdmin && (
+              <TouchableOpacity
+                style={[
+                  styles.headerActionBtn,
+                  { backgroundColor: '#FFFBEB', borderColor: '#FCD34D' }
+                ]}
+                onPress={() => setRoleModalVisible(true)}
+              >
+                <Text style={{ fontSize: 12, fontWeight: '700', color: '#B45309' }}>
+                  {t('roleManageBtn')}
+                </Text>
+              </TouchableOpacity>
+            )}
+
+            {currentUser || isPlayerScorer ? (
+              <TouchableOpacity
+                style={[
+                  styles.headerActionBtn,
+                  { backgroundColor: '#FEF2F2', borderColor: '#FECACA' }
+                ]}
+                onPress={handleLogout}
+              >
+                <Text style={{ fontSize: 12, fontWeight: '700', color: '#DC2626' }}>
+                  {t('logoutBtn', {
+                    name: isPlayerScorer
+                      ? playerScorer.name
+                      : userProfileName || (isSuperAdmin ? t('superAdminName') : currentUser.email)
+                  })}
+                </Text>
+              </TouchableOpacity>
+            ) : (
+              <>
+                <TouchableOpacity
+                  style={[
+                    styles.headerActionBtn,
+                    { backgroundColor: '#ECFDF5', borderColor: '#6EE7B7' }
+                  ]}
+                  onPress={() => openLoginModal('player')}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: '#047857' }}>
+                    {t('playerQuickLoginBtn')}
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.headerActionBtn,
+                    { backgroundColor: '#2563EB', borderColor: '#2563EB' }
+                  ]}
+                  onPress={() => openLoginModal('staff')}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: '#FFFFFF' }}>
+                    {t('adminLoginBtn')}
+                  </Text>
+                </TouchableOpacity>
+              </>
+            )}
+          </View>
         </View>
       </View>
     );
@@ -962,51 +1336,98 @@ export default function App() {
               paddingBottom: 24
             }}
           >
-            {/* 앱 타이틀 헤더 */}
-            <View style={{ alignItems: 'center', marginVertical: 14 }}>
-              <Text style={{ fontSize: 42, marginBottom: 4 }}>🏓</Text>
-              <Text style={{ fontSize: 22, fontWeight: 'bold', color: '#222' }}>
-                {t('appName')}
-              </Text>
+            {/* 깔끔한 브랜드 히어로 배너 */}
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 12,
+                backgroundColor: '#FFFFFF',
+                borderRadius: 18,
+                borderWidth: 1,
+                borderColor: '#E2E8F0',
+                paddingVertical: 18,
+                paddingHorizontal: 20,
+                marginBottom: 18,
+                shadowColor: '#0F172A',
+                shadowOffset: { width: 0, height: 2 },
+                shadowOpacity: 0.04,
+                shadowRadius: 8,
+                elevation: 2
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, flexShrink: 1 }}>
+                <View
+                  style={{
+                    width: 48,
+                    height: 48,
+                    borderRadius: 14,
+                    backgroundColor: '#EFF6FF',
+                    alignItems: 'center',
+                    justifyContent: 'center'
+                  }}
+                >
+                  <Text style={{ fontSize: 26 }}>🏓</Text>
+                </View>
+                <View style={{ flexShrink: 1 }}>
+                  <Text style={{ fontSize: 20, fontWeight: '800', color: '#0F172A', letterSpacing: -0.3 }}>
+                    {t('appName')}
+                  </Text>
+                  <Text style={{ fontSize: 12, color: '#64748B', marginTop: 2 }}>
+                    {t('tourneyListHint')}
+                  </Text>
+                </View>
+              </View>
+
+              {isAdmin && (
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                  <TouchableOpacity
+                    style={{
+                      backgroundColor: '#2563EB',
+                      paddingVertical: 10,
+                      paddingHorizontal: 15,
+                      borderRadius: 11
+                    }}
+                    onPress={() => setCreateTourneyModalVisible(true)}
+                  >
+                    <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '700' }}>
+                      {t('createTourneyBtn')}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={{
+                      backgroundColor: '#F8FAFC',
+                      borderWidth: 1,
+                      borderColor: '#CBD5E1',
+                      paddingVertical: 10,
+                      paddingHorizontal: 14,
+                      borderRadius: 11
+                    }}
+                    onPress={() => setLobbyScreen('playerDb')}
+                  >
+                    <Text style={{ color: '#0F172A', fontSize: 13, fontWeight: '700' }}>
+                      {t('playerDbBtn')} ({globalPlayers.length})
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              )}
             </View>
 
-            {/* 상단 운영자 전용 메뉴 버튼 (2개 균형 배치) */}
-            {isAdmin && (
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginBottom: 18 }}>
-                <TouchableOpacity
-                  style={[styles.genBtn, { flex: 1, minWidth: 160, paddingVertical: 14 }]}
-                  onPress={() => setCreateTourneyModalVisible(true)}
-                >
-                  <Text style={[styles.genBtnText, { fontSize: 15 }]}>{t('createTourneyBtn')}</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={[
-                    styles.genBtn,
-                    { flex: 1, minWidth: 160, backgroundColor: '#34A853', paddingVertical: 14 }
-                  ]}
-                  onPress={() => setLobbyScreen('playerDb')}
-                >
-                  <Text style={[styles.genBtnText, { fontSize: 14 }]}>
-                    {t('playerDbBtn')} ({globalPlayers.length})
-                  </Text>
-                </TouchableOpacity>
-              </View>
-            )}
-
-            {/* 대회 목록 섹션 (최근 대회부터 나열, 대회명 + 날짜 + 간략 요약 표시) */}
+            {/* 대회 목록 섹션 헤더 */}
             <View
               style={{
                 flexDirection: 'row',
                 justifyContent: 'space-between',
                 alignItems: 'center',
-                marginBottom: 10
+                marginBottom: 10,
+                paddingHorizontal: 2
               }}
             >
-              <Text style={{ fontSize: 16, fontWeight: 'bold', color: '#1A73E8' }}>
+              <Text style={{ fontSize: 15, fontWeight: '700', color: '#0F172A' }}>
                 {t('tourneyListHeader', { count: tournaments.length })}
               </Text>
-              <Text style={{ fontSize: 12, color: '#777' }}>{t('tourneyListHint')}</Text>
             </View>
 
             {tournaments.length === 0 ? (
@@ -1037,9 +1458,7 @@ export default function App() {
                     style={[
                       styles.cardBox,
                       {
-                        borderLeftWidth: 5,
-                        borderLeftColor: '#1A73E8',
-                        padding: 16,
+                        padding: 18,
                         marginBottom: 12
                       }
                     ]}
@@ -1048,12 +1467,12 @@ export default function App() {
                       style={{
                         flexDirection: 'row',
                         justifyContent: 'space-between',
-                        alignItems: 'flex-start',
-                        gap: 8
+                        alignItems: 'center',
+                        gap: 10
                       }}
                     >
                       <TouchableOpacity
-                        activeOpacity={0.85}
+                        activeOpacity={0.8}
                         style={{ flex: 1 }}
                         onPress={() => {
                           setSelectedTournamentId(item.id);
@@ -1061,49 +1480,67 @@ export default function App() {
                           setPlaySubView('hub');
                         }}
                       >
-                        {/* 1. 대회명 */}
-                        <Text
-                          style={{
-                            fontSize: 18,
-                            fontWeight: 'bold',
-                            color: '#222',
-                            marginBottom: 6
-                          }}
-                        >
-                          {item.name}
-                        </Text>
+                        {/* 1. 대회명 및 종료 배지 */}
+                        <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+                          <Text
+                            style={{
+                              fontSize: 17,
+                              fontWeight: '700',
+                              color: '#0F172A',
+                              letterSpacing: -0.2
+                            }}
+                          >
+                            {item.name}
+                          </Text>
+                          {Boolean(item.isClosed) && (
+                            <View style={styles.statusBadgeClosed}>
+                              <Text style={{ fontSize: 11, fontWeight: '700', color: '#FFFFFF' }}>
+                                {t('closedBadge')}
+                              </Text>
+                            </View>
+                          )}
+                        </View>
 
-                        {/* 2. 날짜 및 장소 배지 */}
+                        {/* 2. 날짜 · 장소 · 참가 인원 메타 칩 */}
                         <View
                           style={{
                             flexDirection: 'row',
                             flexWrap: 'wrap',
                             alignItems: 'center',
                             gap: 8,
-                            marginBottom: d.summary ? 8 : 0
+                            marginBottom: d.summary ? 10 : 0
                           }}
                         >
                           <View
                             style={{
-                              backgroundColor: '#eef4fd',
+                              backgroundColor: '#EFF6FF',
                               paddingVertical: 3,
                               paddingHorizontal: 9,
-                              borderRadius: 12
+                              borderRadius: 999
                             }}
                           >
-                            <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#1A73E8' }}>
+                            <Text style={{ fontSize: 12, fontWeight: '600', color: '#1D4ED8' }}>
                               📅 {d.eventDate || t('dateTbd')}
                             </Text>
                           </View>
 
                           {Boolean(d.venue) && (
-                            <Text style={{ fontSize: 12, color: '#555' }}>📍 {d.venue}</Text>
+                            <Text style={{ fontSize: 12, color: '#475569' }}>📍 {d.venue}</Text>
                           )}
 
-                          <Text style={{ fontSize: 12, color: '#2E7D32', fontWeight: 'bold' }}>
-                            {t('confirmedCountText', { count: approvedCnt })}
-                            {isAdmin && pendingCnt > 0 ? t('pendingCountSuffix', { count: pendingCnt }) : ''}
-                          </Text>
+                          <View
+                            style={{
+                              backgroundColor: '#ECFDF5',
+                              paddingVertical: 3,
+                              paddingHorizontal: 9,
+                              borderRadius: 999
+                            }}
+                          >
+                            <Text style={{ fontSize: 12, color: '#047857', fontWeight: '600' }}>
+                              {t('confirmedCountText', { count: approvedCnt })}
+                              {isAdmin && pendingCnt > 0 ? t('pendingCountSuffix', { count: pendingCnt }) : ''}
+                            </Text>
+                          </View>
                         </View>
 
                         {/* 3. 대회 간략 요약 내용 */}
@@ -1112,11 +1549,12 @@ export default function App() {
                             numberOfLines={2}
                             style={{
                               fontSize: 13,
-                              color: '#555',
-                              lineHeight: 19,
-                              backgroundColor: '#f8f9fa',
-                              padding: 8,
-                              borderRadius: 8
+                              color: '#475569',
+                              lineHeight: 20,
+                              backgroundColor: '#F8FAFC',
+                              paddingVertical: 8,
+                              paddingHorizontal: 10,
+                              borderRadius: 10
                             }}
                           >
                             {d.summary}
@@ -1124,24 +1562,28 @@ export default function App() {
                         )}
                       </TouchableOpacity>
 
-                      {/* 운영자 이상 삭제 버튼 */}
-                      {isAdmin && (
-                        <TouchableOpacity
-                          style={{
-                            paddingVertical: 5,
-                            paddingHorizontal: 9,
-                            borderRadius: 6,
-                            backgroundColor: '#FDECEA',
-                            borderWidth: 1,
-                            borderColor: '#f5c2c7'
-                          }}
-                          onPress={() => handleDeleteTournament(item)}
-                        >
-                          <Text style={{ fontSize: 11, fontWeight: 'bold', color: '#D93025' }}>
-                            {t('delete')}
-                          </Text>
-                        </TouchableOpacity>
-                      )}
+                      {/* 우측 액션 (삭제 또는 이동 화살표) */}
+                      <View style={{ alignItems: 'flex-end', gap: 8 }}>
+                        {isAdmin && (!item.isClosed || isSuperAdmin) ? (
+                          <TouchableOpacity
+                            style={{
+                              paddingVertical: 5,
+                              paddingHorizontal: 9,
+                              borderRadius: 8,
+                              backgroundColor: '#FEF2F2',
+                              borderWidth: 1,
+                              borderColor: '#FECACA'
+                            }}
+                            onPress={() => handleDeleteTournament(item)}
+                          >
+                            <Text style={{ fontSize: 11, fontWeight: '700', color: '#DC2626' }}>
+                              {t('delete')}
+                            </Text>
+                          </TouchableOpacity>
+                        ) : (
+                          <Text style={{ fontSize: 20, color: '#94A3B8', fontWeight: '300' }}>›</Text>
+                        )}
+                      </View>
                     </View>
                   </View>
                 );
@@ -1243,6 +1685,19 @@ export default function App() {
       );
     }
 
+    // 메뉴 5: 대회 결과 (토너먼트 조별 1위·2위·공동 3위 최종 결과 & 최종 종료 잠금)
+    if (activeTourneyTab === 'results') {
+      return (
+        <TournamentResultsScreen
+          tournament={activeTournament}
+          onSelectTab={handleSelectTopTab}
+          onBackToList={handleBackToTournamentList}
+          onCloseTournament={handleCloseTournament}
+          onReopenTournament={handleReopenTournament}
+        />
+      );
+    }
+
     // 메뉴 4: 대회보기 (실시간 리그전 / 토너먼트 / 선수 DB / 사용설명서)
     const pendingCount = (activeTournament.registrations || []).filter(
       (r) => r.status === 'pending'
@@ -1316,12 +1771,16 @@ export default function App() {
     }
 
     // '대회보기(play)' 기본 허브 화면
-    const leagueBtnLabel = isAdmin
+    const leagueBtnLabel = isTournamentClosed
+      ? t('leagueSpectateBtn')
+      : isAdmin
       ? t('leagueBtn')
       : isScorer
       ? t('leagueScoreBtn')
       : t('leagueSpectateBtn');
-    const tourneyBtnLabel = isAdmin
+    const tourneyBtnLabel = isTournamentClosed
+      ? t('tournamentSpectateBtn')
+      : isAdmin
       ? t('tournamentBtn')
       : isScorer
       ? t('tournamentScoreBtn')
@@ -1338,15 +1797,43 @@ export default function App() {
         />
 
         <ScrollView contentContainerStyle={styles.homeContainer}>
-          <Text style={styles.mainLogo}>🏓</Text>
-          <Text style={[styles.mainTitle, { textAlign: 'center', marginBottom: 12 }]}>
+          <View
+            style={{
+              width: 64,
+              height: 64,
+              borderRadius: 20,
+              backgroundColor: '#EFF6FF',
+              alignItems: 'center',
+              justifyContent: 'center',
+              marginBottom: 12
+            }}
+          >
+            <Text style={{ fontSize: 34 }}>🏓</Text>
+          </View>
+          <Text style={[styles.mainTitle, { textAlign: 'center', marginBottom: 10 }]}>
             {activeTournament.name}
           </Text>
 
-          <View style={styles.dashboardLockSummaryPill}>
-            <Text style={styles.dashboardLockSummaryText}>
-              {isAdmin
+          <View
+            style={[
+              styles.dashboardLockSummaryPill,
+              isTournamentClosed && { backgroundColor: '#1E293B', borderColor: '#0F172A' }
+            ]}
+          >
+            <Text
+              style={[
+                styles.dashboardLockSummaryText,
+                isTournamentClosed && { color: '#FFFFFF' }
+              ]}
+            >
+              {isTournamentClosed
+                ? t('tourneyClosedBanner')
+                : isAdmin
                 ? t('playModeAdminPill')
+                : isPlayerScorer
+                ? playerScorer.scope === 'all'
+                  ? t('playModePlayerAllPill', { name: playerScorer.name })
+                  : t('playModePlayerOwnPill', { name: playerScorer.name })
                 : isScorer
                 ? t('playModeScorerPill')
                 : t('playModeSpectatorPill')}
@@ -1354,27 +1841,46 @@ export default function App() {
           </View>
 
           <TouchableOpacity
-            style={[styles.menuBtn, { backgroundColor: '#1A73E8' }]}
+            style={styles.hubCardBtn}
+            activeOpacity={0.8}
             onPress={() => setPlaySubView('league')}
           >
-            <Text style={styles.menuBtnText}>{leagueBtnLabel}</Text>
+            <View style={[styles.hubCardIconBox, { backgroundColor: '#EFF6FF' }]}>
+              <Text style={{ fontSize: 20 }}>🔄</Text>
+            </View>
+            <Text style={{ flex: 1, fontSize: 16, fontWeight: '700', color: '#0F172A' }}>
+              {leagueBtnLabel.replace(/^🔄\s*/, '')}
+            </Text>
+            <Text style={{ fontSize: 20, color: '#94A3B8' }}>›</Text>
           </TouchableOpacity>
 
           <TouchableOpacity
-            style={[styles.menuBtn, { backgroundColor: '#34A853' }]}
+            style={styles.hubCardBtn}
+            activeOpacity={0.8}
             onPress={() => setPlaySubView('tournament')}
           >
-            <Text style={styles.menuBtnText}>{tourneyBtnLabel}</Text>
+            <View style={[styles.hubCardIconBox, { backgroundColor: '#ECFDF5' }]}>
+              <Text style={{ fontSize: 20 }}>🏆</Text>
+            </View>
+            <Text style={{ flex: 1, fontSize: 16, fontWeight: '700', color: '#0F172A' }}>
+              {tourneyBtnLabel.replace(/^🏆\s*/, '')}
+            </Text>
+            <Text style={{ fontSize: 20, color: '#94A3B8' }}>›</Text>
           </TouchableOpacity>
 
           {isAdmin && (
             <TouchableOpacity
-              style={[styles.menuBtn, { backgroundColor: '#5C6BC0' }]}
+              style={styles.hubCardBtn}
+              activeOpacity={0.8}
               onPress={() => setPlaySubView('playerDb')}
             >
-              <Text style={styles.menuBtnText}>
-                {t('playerDbBtn')} ({globalPlayers.length})
+              <View style={[styles.hubCardIconBox, { backgroundColor: '#F5F3FF' }]}>
+                <Text style={{ fontSize: 20 }}>👥</Text>
+              </View>
+              <Text style={{ flex: 1, fontSize: 16, fontWeight: '700', color: '#0F172A' }}>
+                {t('playerDbBtn').replace(/^👥\s*/, '')} ({globalPlayers.length})
               </Text>
+              <Text style={{ fontSize: 20, color: '#94A3B8' }}>›</Text>
             </TouchableOpacity>
           )}
 
@@ -1405,7 +1911,7 @@ export default function App() {
               onSubmit={handleCreateTournament}
             />
 
-            {/* 운영자/진행자 로그인 모달 */}
+            {/* 운영자/스태프 및 선수 간편 PIN 로그인 모달 */}
             <Modal
               visible={loginModalVisible}
               transparent
@@ -1414,56 +1920,150 @@ export default function App() {
             >
               <View style={styles.modalBg}>
                 <View style={styles.modalBox}>
-                  <Text style={{ fontSize: 18, fontWeight: 'bold', marginBottom: 6 }}>
-                    {t('loginModalTitle')}
-                  </Text>
-                  <Text style={{ fontSize: 12, color: '#666', marginBottom: 14 }}>
-                    {t('loginModalDesc')}
-                  </Text>
-
-                  <Text style={styles.fieldLabel}>{t('emailLabel')}</Text>
-                  <TextInput
-                    style={[styles.input, { flex: 0, marginRight: 0, marginBottom: 12 }]}
-                    placeholder="example@email.com"
-                    autoCapitalize="none"
-                    keyboardType="email-address"
-                    value={loginEmail}
-                    onChangeText={setLoginEmail}
-                  />
-
-                  <Text style={styles.fieldLabel}>{t('passwordLabel')}</Text>
-                  <TextInput
-                    style={[styles.input, { flex: 0, marginRight: 0, marginBottom: 16 }]}
-                    placeholder={t('passwordPlaceholder')}
-                    secureTextEntry
-                    returnKeyType="done"
-                    value={loginPassword}
-                    onChangeText={setLoginPassword}
-                    onSubmitEditing={handleLogin}
-                  />
-
-                  <View style={{ flexDirection: 'row', gap: 10 }}>
+                  {/* 모드 전환 탭 */}
+                  <View style={[styles.radioGroup, { marginBottom: 14 }]}>
                     <TouchableOpacity
                       style={[
-                        styles.genBtn,
-                        { flex: 1, backgroundColor: '#e0e0e0', paddingVertical: 12 }
+                        styles.radioBtn,
+                        { marginHorizontal: 0, marginRight: 6, paddingVertical: 10 },
+                        loginMode === 'player' && styles.radioBtnActive
                       ]}
-                      onPress={() => setLoginModalVisible(false)}
+                      onPress={() => setLoginMode('player')}
                     >
-                      <Text style={[styles.genBtnText, { color: '#333', fontSize: 14 }]}>
-                        {t('cancel')}
+                      <Text
+                        style={[
+                          styles.radioText,
+                          loginMode === 'player' && styles.radioTextActive
+                        ]}
+                      >
+                        {t('playerLoginTab')}
                       </Text>
                     </TouchableOpacity>
                     <TouchableOpacity
-                      style={[styles.genBtn, { flex: 2, paddingVertical: 12 }]}
-                      onPress={handleLogin}
-                      disabled={loginLoading}
+                      style={[
+                        styles.radioBtn,
+                        { marginHorizontal: 0, paddingVertical: 10 },
+                        loginMode === 'staff' && styles.radioBtnActive
+                      ]}
+                      onPress={() => setLoginMode('staff')}
                     >
-                      <Text style={[styles.genBtnText, { fontSize: 15 }]}>
-                        {loginLoading ? t('loggingIn') : t('loginBtn')}
+                      <Text
+                        style={[
+                          styles.radioText,
+                          loginMode === 'staff' && styles.radioTextActive
+                        ]}
+                      >
+                        {t('staffLoginTab')}
                       </Text>
                     </TouchableOpacity>
                   </View>
+
+                  {loginMode === 'player' ? (
+                    <>
+                      <Text style={{ fontSize: 12, color: '#555', lineHeight: 18, marginBottom: 14 }}>
+                        {t('playerLoginDesc')}
+                      </Text>
+
+                      <Text style={styles.fieldLabel}>{t('playerLoginNameLabel')}</Text>
+                      <TextInput
+                        style={[styles.input, { flex: 0, marginRight: 0, marginBottom: 12 }]}
+                        placeholder={t('regNamePlaceholder')}
+                        value={playerLoginName}
+                        onChangeText={setPlayerLoginName}
+                      />
+
+                      <Text style={styles.fieldLabel}>{t('playerLoginPinLabel')}</Text>
+                      <TextInput
+                        style={[styles.input, { flex: 0, marginRight: 0, marginBottom: 16 }]}
+                        placeholder={t('playerLoginPinPlaceholder')}
+                        keyboardType="number-pad"
+                        maxLength={4}
+                        secureTextEntry
+                        returnKeyType="done"
+                        value={playerLoginPin}
+                        onChangeText={(txt) => setPlayerLoginPin(txt.replace(/[^0-9]/g, ''))}
+                        onSubmitEditing={handlePlayerScorerLogin}
+                      />
+
+                      <View style={{ flexDirection: 'row', gap: 10 }}>
+                        <TouchableOpacity
+                          style={[
+                            styles.genBtn,
+                            { flex: 1, backgroundColor: '#e0e0e0', paddingVertical: 12 }
+                          ]}
+                          onPress={() => setLoginModalVisible(false)}
+                        >
+                          <Text style={[styles.genBtnText, { color: '#333', fontSize: 14 }]}>
+                            {t('cancel')}
+                          </Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={[
+                            styles.genBtn,
+                            { flex: 2, backgroundColor: '#2E7D32', paddingVertical: 12 }
+                          ]}
+                          onPress={handlePlayerScorerLogin}
+                        >
+                          <Text style={[styles.genBtnText, { fontSize: 15 }]}>
+                            {t('playerLoginSubmitBtn')}
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
+                    </>
+                  ) : (
+                    <>
+                      <Text style={{ fontSize: 18, fontWeight: 'bold', marginBottom: 6 }}>
+                        {t('loginModalTitle')}
+                      </Text>
+                      <Text style={{ fontSize: 12, color: '#666', marginBottom: 14 }}>
+                        {t('loginModalDesc')}
+                      </Text>
+
+                      <Text style={styles.fieldLabel}>{t('emailLabel')}</Text>
+                      <TextInput
+                        style={[styles.input, { flex: 0, marginRight: 0, marginBottom: 12 }]}
+                        placeholder="example@email.com"
+                        autoCapitalize="none"
+                        keyboardType="email-address"
+                        value={loginEmail}
+                        onChangeText={setLoginEmail}
+                      />
+
+                      <Text style={styles.fieldLabel}>{t('passwordLabel')}</Text>
+                      <TextInput
+                        style={[styles.input, { flex: 0, marginRight: 0, marginBottom: 16 }]}
+                        placeholder={t('passwordPlaceholder')}
+                        secureTextEntry
+                        returnKeyType="done"
+                        value={loginPassword}
+                        onChangeText={setLoginPassword}
+                        onSubmitEditing={handleLogin}
+                      />
+
+                      <View style={{ flexDirection: 'row', gap: 10 }}>
+                        <TouchableOpacity
+                          style={[
+                            styles.genBtn,
+                            { flex: 1, backgroundColor: '#e0e0e0', paddingVertical: 12 }
+                          ]}
+                          onPress={() => setLoginModalVisible(false)}
+                        >
+                          <Text style={[styles.genBtnText, { color: '#333', fontSize: 14 }]}>
+                            {t('cancel')}
+                          </Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={[styles.genBtn, { flex: 2, paddingVertical: 12 }]}
+                          onPress={handleLogin}
+                          disabled={loginLoading}
+                        >
+                          <Text style={[styles.genBtnText, { fontSize: 15 }]}>
+                            {loginLoading ? t('loggingIn') : t('loginBtn')}
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
+                    </>
+                  )}
                 </View>
               </View>
             </Modal>
@@ -1492,6 +2092,15 @@ export default function App() {
                         placeholder={t('staffNamePlaceholder')}
                         value={newStaffName}
                         onChangeText={setNewStaffName}
+                      />
+
+                      <Text style={styles.fieldLabel}>{t('staffPhoneLabel')}</Text>
+                      <TextInput
+                        style={[styles.input, { flex: 0, marginRight: 0, marginBottom: 10 }]}
+                        placeholder={t('staffPhonePlaceholder')}
+                        keyboardType="phone-pad"
+                        value={newStaffPhone}
+                        onChangeText={setNewStaffPhone}
                       />
 
                       <Text style={styles.fieldLabel}>{t('staffEmailLabel')}</Text>
@@ -1586,6 +2195,11 @@ export default function App() {
                               <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#222' }}>
                                 {u.displayName || u.email} ({u.email})
                               </Text>
+                              {Boolean(u.phone) && (
+                                <Text style={{ fontSize: 12, color: '#555', marginTop: 2 }}>
+                                  📞 {u.phone}
+                                </Text>
+                              )}
                               {isRoot ? (
                                 <Text style={{ fontSize: 12, color: '#E65100', marginTop: 4 }}>
                                   {t('superAdminFixed')}
