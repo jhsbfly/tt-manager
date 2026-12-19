@@ -386,7 +386,9 @@ export const secondaryAuth = getAuth(secondaryApp);
 export const DEFAULT_CLUB_KEY = '__DEFAULT_CLUB__';
 
 export function getDisplayClubName(clubKey, t) {
-  if (!clubKey || clubKey === DEFAULT_CLUB_KEY) return t('defaultClub');
+  if (!clubKey || clubKey === DEFAULT_CLUB_KEY || clubKey === '기본클럽' || clubKey === '기본동호회') {
+    return t('defaultClub');
+  }
   return clubKey;
 }
 
@@ -395,9 +397,112 @@ export function normalizeName(item) {
   return raw.replace(/\s+/g, '').toLowerCase();
 }
 
+// 부수 상수 (선수부=0, 1부=1 ... 15부=15)
+export const PLAYER_GRADES = [
+  { value: 0, label: '선수부', short: '선' },
+  ...Array.from({ length: 15 }, (_, i) => ({
+    value: i + 1,
+    label: `${i + 1}부`,
+    short: String(i + 1)
+  }))
+];
+
+// 기존 '박상일6', '조영임8+', '1홍길동', '박상일(6)', '홍길동(선수부)' 등 자동 분리
+export function splitPlayerNameAndGrade(rawName, explicitGrade = null) {
+  const raw = String(rawName || '').trim();
+  let realName = raw;
+  let grade =
+    explicitGrade !== null && explicitGrade !== undefined && explicitGrade !== ''
+      ? Number(explicitGrade)
+      : null;
+  let plusMinus = '';
+
+  if (Number.isNaN(grade)) grade = null;
+
+  // 1) 괄호 형태: 박상일(6), 박상일(6부), 박상일(5+부), 박상일(5부+), 박상일(5+), 홍길동(선), 홍길동(선수부)
+  const parenMatch = raw.match(/^(.+?)\s*\(\s*(선수부|선|\d+)\s*([+-])?\s*부?\s*([+-])?\s*\)$/);
+  if (parenMatch) {
+    realName = parenMatch[1].trim();
+    if (grade === null) {
+      grade = parenMatch[2].includes('선') ? 0 : Math.min(15, parseInt(parenMatch[2], 10));
+    }
+    plusMinus = parenMatch[3] || parenMatch[4] || '';
+    return { realName, grade, plusMinus };
+  }
+
+  // 2) 뒤 숫자 형태: 박상일6, 조영임8+, 김철수10-
+  const suffixMatch = raw.match(/^([^0-9]+?)\s*(\d{1,2})\s*([+-])?$/);
+  if (suffixMatch) {
+    realName = suffixMatch[1].trim();
+    if (grade === null) {
+      grade = Math.min(15, parseInt(suffixMatch[2], 10));
+    }
+    plusMinus = suffixMatch[3] || '';
+    return { realName, grade, plusMinus };
+  }
+
+  // 3) 앞 숫자 형태: 1홍길동, 6박상일
+  const prefixMatch = raw.match(/^(\d{1,2})\s*([+-])?\s*([^0-9]+)$/);
+  if (prefixMatch) {
+    realName = prefixMatch[3].trim();
+    if (grade === null) {
+      grade = Math.min(15, parseInt(prefixMatch[1], 10));
+    }
+    plusMinus = prefixMatch[2] || '';
+    return { realName, grade, plusMinus };
+  }
+
+  return { realName, grade, plusMinus };
+}
+
+// 대진표·리그표용 짧은 표기: 박상일(6), 김태민(5+), 홍길동(선)
+export function formatPlayerShortName(realName, grade = null, plusMinus = '') {
+  const clean = String(realName || '').trim();
+  if (!clean) return '';
+  if (grade === null || grade === undefined || grade === '') return clean;
+  const num = Number(grade);
+  if (Number.isNaN(num)) return clean;
+  const pm = plusMinus === true ? '+' : String(plusMinus || '');
+  const gShort = num === 0 ? `선${pm}` : `${num}${pm}`;
+  return `${clean}(${gShort})`;
+}
+
+// 선수 관리 DB 목록·미리보기용 풀 표기: 박상일(6부), 김태민(5+부), 홍길동(선수부)
+export function formatPlayerDbLabel(playerOrName) {
+  if (!playerOrName) return '';
+  if (typeof playerOrName === 'string') {
+    const parsed = splitPlayerNameAndGrade(playerOrName, null);
+    if (parsed.grade === null) return parsed.realName;
+    const gLabel =
+      parsed.grade === 0
+        ? `선수부${parsed.plusMinus || ''}`
+        : `${parsed.grade}${parsed.plusMinus || ''}부`;
+    return `${parsed.realName}(${gLabel})`;
+  }
+  const parsed = splitPlayerNameAndGrade(playerOrName.name || playerOrName.realName, playerOrName.grade);
+  const rName = (playerOrName.realName || parsed.realName || playerOrName.name || '').trim();
+  const gVal =
+    playerOrName.grade !== null && playerOrName.grade !== undefined && playerOrName.grade !== ''
+      ? Number(playerOrName.grade)
+      : parsed.grade;
+  if (gVal === null || Number.isNaN(gVal)) return rName;
+  const pm =
+    playerOrName.gradePlus === true
+      ? '+'
+      : playerOrName.gradePlus === false
+      ? ''
+      : playerOrName.plusMinus !== undefined
+      ? String(playerOrName.plusMinus || '')
+      : parsed.plusMinus || '';
+  const gLabel = gVal === 0 ? `선수부${pm}` : `${gVal}${pm}부`;
+  return `${rName}(${gLabel})`;
+}
+
 export function extractNumber(str) {
   if (!str) return 9999;
-  const match = String(str).match(/\d+/);
+  const text = String(str);
+  if (/\(\s*선(수부)?\s*\)/.test(text) || text.includes('선수부')) return 0;
+  const match = text.match(/\d+/);
   return match ? parseInt(match[0], 10) : 9999;
 }
 
@@ -419,6 +524,48 @@ export function isPlayerInMatch(match, playerName) {
   return false;
 }
 
+// 개별 경기 점수 잠금 상태 계산 (운영자 수동 잠금 + 최초 입력 후 N분 자동 잠금 + 운영자 수동 잠금 해제)
+export function getMatchScoreLockState(match, lockMinutes = 5, nowMs = Date.now()) {
+  if (!match) {
+    return { isLocked: false, reason: null, remainingMs: 0, isManualUnlocked: false, isScored: false };
+  }
+  const isScored = Boolean(
+    match.completed ||
+      (match.winner && match.winner !== 'BYE' && match.winner !== 'WAITING') ||
+      (match.s1 !== undefined && match.s1 !== null && String(match.s1).trim() !== '') ||
+      (match.s2 !== undefined && match.s2 !== null && String(match.s2).trim() !== '')
+  );
+  if (match.scoreLocked === true) {
+    return { isLocked: true, reason: 'manual', remainingMs: 0, isManualUnlocked: false, isScored };
+  }
+  if (!isScored) {
+    return { isLocked: false, reason: null, remainingMs: 0, isManualUnlocked: false, isScored: false };
+  }
+  if (match.scoreManualUnlocked === true && !match.firstScoredAt) {
+    return { isLocked: false, reason: 'unlocked', remainingMs: 0, isManualUnlocked: true, isScored: true };
+  }
+  const mins = Number(lockMinutes);
+  if (!mins || mins <= 0) {
+    return { isLocked: false, reason: null, remainingMs: 0, isManualUnlocked: false, isScored: true };
+  }
+  const anchor = Number(match.firstScoredAt || match.lastScoredAt || 0);
+  if (!anchor) {
+    return { isLocked: false, reason: null, remainingMs: 0, isManualUnlocked: false, isScored: true };
+  }
+  const lockMs = mins * 60 * 1000;
+  const elapsed = Math.max(0, nowMs - anchor);
+  if (elapsed >= lockMs) {
+    return { isLocked: true, reason: 'auto', remainingMs: 0, isManualUnlocked: false, isScored: true };
+  }
+  return {
+    isLocked: false,
+    reason: 'countdown',
+    remainingMs: lockMs - elapsed,
+    isManualUnlocked: false,
+    isScored: true
+  };
+}
+
 // 개별 경기 점수/승자 입력 권한 판별 (운영자 · 스태프 진행자 · 선수 DB 지정 진행자 · 참가 선수 본인)
 export function canPlayerScoreMatch(match, authState, stage = 'any') {
   if (!match || !authState) return false;
@@ -437,26 +584,69 @@ export function canPlayerScoreMatch(match, authState, stage = 'any') {
   if (ps.tournamentId && authState.activeTourneyId && ps.tournamentId !== authState.activeTourneyId) {
     return false;
   }
-  return isPlayerInMatch(match, ps.name);
+  if (!isPlayerInMatch(match, ps.name)) return false;
+
+  // 하이브리드 잠금 검증 (운영자 수동 잠금 또는 최초 점수 입력 후 N분 경과 시 자동 잠금)
+  const lockMinutes =
+    authState.selfScoreLockMinutes !== undefined ? authState.selfScoreLockMinutes : 5;
+  const lockState = getMatchScoreLockState(match, lockMinutes, authState.nowMs || Date.now());
+  if (lockState.isLocked) return false;
+
+  return true;
 }
 
-// 확장된 선수 DB 객체 정규화 (기존 { name, club } 데이터와 100% 하위 호환 · 진행자 기본 범위는 본인 출전 경기만)
+// 확장된 선수 DB 객체 정규화 (v10-2: realName + grade + gender + 4자리 pin 통합, 기존 데이터 100% 하위 호환)
 export function normalizePlayerRecord(item) {
   if (typeof item === 'string') {
+    const parsed = splitPlayerNameAndGrade(item.trim(), null);
+    const isPlus = parsed.plusMinus === '+';
     return {
       name: item.trim(),
+      realName: parsed.realName,
+      grade: parsed.grade,
+      gradePlus: isPlus,
+      plusMinus: parsed.plusMinus || '',
+      gender: 'male',
       club: DEFAULT_CLUB_KEY,
       teamName: '',
       detailRating: '',
       note: '',
       phone: '',
+      pin: '',
       isScorer: false,
       scorerScope: 'own',
       scorerPin: ''
     };
   }
+  const rawName = (item?.name || '').trim();
+  const explicitGrade =
+    item?.grade !== undefined && item?.grade !== null && item?.grade !== ''
+      ? Number(item.grade)
+      : null;
+  const parsed = splitPlayerNameAndGrade(rawName || item?.realName || '', explicitGrade);
+  const finalRealName = (item?.realName || parsed.realName || rawName).trim();
+  const finalGrade = explicitGrade !== null && !Number.isNaN(explicitGrade) ? explicitGrade : parsed.grade;
+  const finalGradePlus =
+    item?.gradePlus !== undefined
+      ? Boolean(item.gradePlus)
+      : item?.plusMinus !== undefined
+      ? item.plusMinus === '+'
+      : parsed.plusMinus === '+';
+  const finalPlusMinus = finalGradePlus
+    ? '+'
+    : item?.plusMinus === '-' || parsed.plusMinus === '-'
+    ? '-'
+    : '';
+  const finalName = rawName || formatPlayerShortName(finalRealName, finalGrade, finalPlusMinus);
+  const cleanPin = String(item?.pin || item?.scorerPin || '').replace(/[^0-9]/g, '').slice(0, 4);
+
   return {
-    name: (item?.name || '').trim(),
+    name: finalName,
+    realName: finalRealName,
+    grade: finalGrade,
+    gradePlus: finalGradePlus,
+    plusMinus: finalPlusMinus,
+    gender: item?.gender === 'female' ? 'female' : 'male',
     club: (item?.club || '').trim() || DEFAULT_CLUB_KEY,
     teamName: (item?.teamName || '').trim(),
     detailRating:
@@ -465,9 +655,10 @@ export function normalizePlayerRecord(item) {
         : '',
     note: (item?.note || '').trim(),
     phone: (item?.phone || '').trim(),
+    pin: cleanPin,
     isScorer: Boolean(item?.isScorer),
     scorerScope: item?.scorerScope === 'all' ? 'all' : 'own',
-    scorerPin: String(item?.scorerPin || '').replace(/[^0-9]/g, '').slice(0, 4)
+    scorerPin: cleanPin
   };
 }
 
@@ -491,17 +682,20 @@ export function sortPlayers(list) {
     const numA = extractNumber(nameA);
     const numB = extractNumber(nameB);
     if (numA !== numB) return numA - numB;
+    const plusA = (typeof a === 'object' && a?.gradePlus) || nameA.includes('+') ? 0 : 1;
+    const plusB = (typeof b === 'object' && b?.gradePlus) || nameB.includes('+') ? 0 : 1;
+    if (plusA !== plusB) return plusA - plusB;
     return nameA.localeCompare(nameB, 'ko');
   });
 }
 
 // ==========================================
-// 자동 조 편성 마법사 알고리즘 (부수 균등 · 클럽 분산 · 동급 랜덤)
+// 자동 조 편성 마법사 알고리즘 (부수 균등 · 동호회 분산 · 동급 랜덤)
 // ==========================================
 
 // 선수의 유효 실력 점수 산정 (숫자가 낮을수록 상위 실력)
-// 1순위: 운영자 전용 세부 부수(detailRating: .0 최상위 ~ .9 하위, 예: 7.2가 7.7보다 상위)
-// 2순위: 이름 속 부수 숫자 + 기호 보정 ('9+' -> 9.2 상위, '9' -> 9.5 보통, '9-' -> 9.8 하위)
+// 1순위: 운영자 전용 세부 부수(detailRating: .0 최상위 ~ .9 하위, 예: 5.0 최상위 > 5.5 보통 > 5.9 하위)
+// 2순위: 부수 + 기호 보정 ('5+' -> 5.0 해당 부수 최상위, '5' -> 5.5 보통, '5-' -> 5.8 하위)
 export function getEffectiveSkillRating(item, useDetailRating = true) {
   const isObj = item && typeof item === 'object';
   const rawDetail = isObj ? item.detailRating : '';
@@ -512,12 +706,28 @@ export function getEffectiveSkillRating(item, useDetailRating = true) {
     }
   }
   const name = isObj ? String(item.name || '') : String(item || '');
+  const hasPlus =
+    (isObj && (item.gradePlus === true || item.plusMinus === '+')) || name.includes('+');
+  const hasMinus =
+    (isObj && item.plusMinus === '-') || (!hasPlus && name.includes('-'));
+
+  if (isObj && item.grade !== null && item.grade !== undefined && item.grade !== '') {
+    const gNum = Number(item.grade);
+    if (!Number.isNaN(gNum)) {
+      if (hasPlus) return gNum;        // 예: 5+ -> 5.0 (해당 부수 최상위)
+      if (hasMinus) return gNum + 0.8;
+      return gNum + 0.5;
+    }
+  }
+  if (/\(\s*선(수부)?\+?\s*\)/.test(name) || name.includes('선수부')) {
+    return hasPlus ? 0.0 : 0.5;
+  }
   const match = name.match(/([+-])?\s*(\d+)\s*([+-])?/);
   if (!match) return 9999;
   const base = parseInt(match[2], 10);
   const sign = match[3] || match[1];
-  if (sign === '+') return base + 0.2;
-  if (sign === '-') return base + 0.8;
+  if (sign === '+' || hasPlus) return base; // 예: 5+ -> 5.0 (최상위)
+  if (sign === '-' || hasMinus) return base + 0.8;
   return base + 0.5;
 }
 
@@ -610,7 +820,7 @@ export function calculateGroupSplitPlan(totalPlayers, splitMode, inputValue, rem
   };
 }
 
-// 단일 조의 평균 부수 및 클럽 중복 현황 계산 (미리보기 및 수동 맞교환 시 실시간 재계산용)
+// 단일 조의 평균 부수 및 동호회 중복 현황 계산 (미리보기 및 수동 맞교환 시 실시간 재계산용)
 export function computeGroupPreviewStats(playerNames, playerLookupMap, useDetailRating = true) {
   const names = Array.isArray(playerNames) ? playerNames : [];
   let sum = 0;
@@ -625,7 +835,7 @@ export function computeGroupPreviewStats(playerNames, playerLookupMap, useDetail
       ratedCount += 1;
     }
     const club = (rec.club || '').trim() || DEFAULT_CLUB_KEY;
-    if (club !== DEFAULT_CLUB_KEY) {
+    if (club !== DEFAULT_CLUB_KEY && club !== '기본클럽' && club !== '기본동호회') {
       clubCounts[club] = (clubCounts[club] || 0) + 1;
     }
   });
@@ -645,7 +855,7 @@ export function computeGroupPreviewStats(playerNames, playerLookupMap, useDetail
   };
 }
 
-// 클럽 분산 + 부수 균등 스네이크 + 동급 랜덤 자동 조 편성 실행
+// 동호회 분산 + 부수 균등 스네이크 + 동급 랜덤 자동 조 편성 실행
 export function autoGenerateLeagueGroups(selectedPlayerRecords, options = {}) {
   const {
     groupCount = 1,
@@ -715,12 +925,12 @@ export function autoGenerateLeagueGroups(selectedPlayerRecords, options = {}) {
     pot++;
   }
 
-  // 같은 클럽 분산 최적화 (기본클럽 제외, 실력 균형을 해치지 않는 범위에서 최적 맞교환)
+  // 같은 동호회 분산 최적화 (기본동호회 제외, 실력 균형을 해치지 않는 범위에서 최적 맞교환)
   const calcGroupConflict = (arr) => {
     const counts = {};
     for (let i = 0; i < arr.length; i++) {
       const c = arr[i].club || DEFAULT_CLUB_KEY;
-      if (c === DEFAULT_CLUB_KEY) continue;
+      if (c === DEFAULT_CLUB_KEY || c === '기본클럽' || c === '기본동호회') continue;
       counts[c] = (counts[c] || 0) + 1;
     }
     let pairs = 0;
@@ -819,6 +1029,70 @@ export function autoGenerateLeagueGroups(selectedPlayerRecords, options = {}) {
   });
 }
 
+// 참가신청 / 신청조회·수정 마감 일시 문자열 파싱 ('YYYY-MM-DD' 또는 'YYYY-MM-DD HH:mm')
+export function parseDeadlineMs(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  const m = s.match(/^(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const hasTime = m[4] !== undefined && m[5] !== undefined;
+  const hh = hasTime ? Number(m[4]) : 23;
+  const mm = hasTime ? Number(m[5]) : 59;
+  const ss = m[6] !== undefined ? Number(m[6]) : 59;
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 59) return null;
+  const dt = new Date(y, mo - 1, d, hh, mm, ss, 999);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
+  return dt.getTime();
+}
+
+// 참가신청 마감 / 신청조회·수정 마감 통합 상태 계산
+export function getRegistrationCloseState(tournament, nowMs = Date.now()) {
+  const d = tournament?.details || {};
+  const tourneyClosed = Boolean(tournament?.isClosed);
+  const manualRegClosed = Boolean(tournament?.registrationClosed ?? d.registrationClosed);
+  const manualEditClosed = Boolean(tournament?.registrationEditClosed ?? d.registrationEditClosed);
+  const regDeadline = String(tournament?.registrationDeadline ?? d.registrationDeadline ?? '').trim();
+  const editDeadline = String(tournament?.registrationEditDeadline ?? d.registrationEditDeadline ?? '').trim();
+  const regDeadlineMs = parseDeadlineMs(regDeadline);
+  const editDeadlineMs = parseDeadlineMs(editDeadline);
+  const autoRegExpired = Boolean(regDeadlineMs && nowMs >= regDeadlineMs);
+  const autoEditExpired = Boolean(editDeadlineMs && nowMs >= editDeadlineMs);
+
+  const isRegClosed = tourneyClosed || manualRegClosed || autoRegExpired;
+  const isEditClosed = tourneyClosed || manualEditClosed || autoEditExpired;
+
+  return {
+    tourneyClosed,
+    manualRegClosed,
+    manualEditClosed,
+    regDeadline,
+    editDeadline,
+    regDeadlineMs,
+    editDeadlineMs,
+    autoRegExpired,
+    autoEditExpired,
+    regCloseReason: tourneyClosed
+      ? 'tournament'
+      : manualRegClosed
+      ? 'manual'
+      : autoRegExpired
+      ? 'deadline'
+      : null,
+    editCloseReason: tourneyClosed
+      ? 'tournament'
+      : manualEditClosed
+      ? 'manual'
+      : autoEditExpired
+      ? 'deadline'
+      : null,
+    isRegClosed,
+    isEditClosed
+  };
+}
+
 // 대회 현황 기본 상세 데이터 템플릿 (18개 항목 구조화)
 export function createDefaultTourneyDetails() {
   return {
@@ -842,7 +1116,15 @@ export function createDefaultTourneyDetails() {
     attachmentNote: '',         // 추가 파일·안내 메모
     allowPlayerSelfScore: true, // 참가 선수 본인 출전 경기 점수 입력 허용 (전체 기본값)
     allowLeagueSelfScore: true, // 리그전 참가자 전체 본인 출전 경기 진행자 권한 ON/OFF
-    allowTourneySelfScore: true // 토너먼트 참가자 전체 본인 출전 경기 진행자 권한 ON/OFF
+    allowTourneySelfScore: true, // 토너먼트 참가자 전체 본인 출전 경기 진행자 권한 ON/OFF
+    selfScoreLockMinutes: 5,    // 참가자 최초 점수 입력 후 자동 잠금 대기 시간(분 · 0이면 자동 잠금 끄기)
+    registrationClosed: false,  // 참가신청 수동 마감 여부
+    registrationEditClosed: false, // 신청조회·수정(취소) 수동 마감 여부
+    registrationDeadline: '',   // 참가신청 자동 마감 일시 ('YYYY-MM-DD HH:mm')
+    registrationEditDeadline: '', // 신청조회·수정 자동 마감 일시 ('YYYY-MM-DD HH:mm')
+    registrationDeadlineMs: null,
+    registrationEditDeadlineMs: null,
+    enableTableBoard: false
   };
 }
 
@@ -970,6 +1252,7 @@ export function calculateStandingsData(players, matches, rankingSystem, matchMap
   });
 
   (matches || []).forEach((m) => {
+    if (m.isVoid) return;
     if (!m.completed && m.s1 === '' && m.s2 === '') return;
     if (!stats[m.p1] || !stats[m.p2]) return;
     const s1 = parseInt(m.s1 || '0', 10);
@@ -1267,40 +1550,40 @@ export const translations = {
     backToTournaments: '◀ 대회 목록',
     manualTitle: '앱 사용 설명서',
     playerManagerTitle: '선수 관리 DB (전체 공용)',
-    addClubBtn: '+ 클럽',
+    addClubBtn: '+ 동호회',
     newPlayerModalBtn: '+ 새 선수 등록',
     export: '내보내기',
     all: '전체',
-    defaultClub: '기본클럽',
-    addingToClubHint: '현재 [{club}] 탭 기준입니다. (새 선수 등록 창에서 클럽·팀명·세부부수 입력 가능)',
+    defaultClub: '기본동호회',
+    addingToClubHint: '현재 [{club}] 탭 기준입니다. (새 선수 등록 창에서 동호회·팀명·세부부수 입력 가능)',
     add: '추가',
     edit: '수정',
     import: '일괄 추가',
-    searchPlayerPlaceholder: '이름, 부수, 클럽, 팀명, 비고 검색...',
+    searchPlayerPlaceholder: '이름, 부수, 동호회, 팀명, 비고 검색...',
     clearSearch: '지우기',
     noSearchResults: "'{query}'에 대한 검색 결과가 없습니다.",
     previewDisplayName: '미리보기: [{club}] {name}',
     playerNameLabel: '이름과 부수 (예: 홍길동6 또는 1홍길동)',
     playerNamePlaceholder: '예: 홍길동6',
-    playerClubLabel: '소속 클럽',
-    playerClubPlaceholder: '미입력 시 기본클럽으로 저장',
+    playerClubLabel: '소속 동호회',
+    playerClubPlaceholder: '미입력 시 기본동호회로 저장',
     playerTeamLabel: '팀명 (단체전 구분)',
     playerTeamPlaceholder: '예: 부여 (개인전 전용이면 비워둠)',
     playerDetailRatingLabel: '세부 부수 조정 (부수.0 ~ 부수.9 · 운영자 전용 열람)',
     playerDetailRatingPlaceholder: '예: 7.2 (숫자가 낮을수록 상위 실력)',
-    playerDetailRatingGuide: '※ 숫자가 낮을수록 상위 실력입니다. (.0 최상위 · .5 보통 · .9 하위 / 예: 7.2부가 7.7부보다 실력이 높으며, 이름의 "+" 표기는 해당 부수 상위 .2로 자동 반영됩니다.)',
+    playerDetailRatingGuide: '※ 숫자가 낮을수록 상위 실력입니다. (.0 최상위 · .5 보통 · .9 하위 / 예: 7.2부가 7.7부보다 실력이 높으며, "+" 표기(예: 5+)는 해당 부수 최상위 .0(5.0)으로 자동 반영됩니다.)',
     autoGroupBtn: '🪄 자동 조 편성',
     playerNoteLabel: '비고',
     playerNotePlaceholder: '특이사항 메모 (예: 전형, 연락처 등)',
     saveChanges: '수정 완료',
     exportSelectTitle: '내보낼 대상 선택',
     exportAllPlayers: '전체 선수 명단',
-    newClubTitle: '새 클럽 추가',
-    clubNamePlaceholder: '클럽 이름 입력 (예: 굿뜨래)',
+    newClubTitle: '새 동호회 추가',
+    clubNamePlaceholder: '동호회 이름 입력 (예: 굿뜨래)',
     notice: '알림',
     enterName: '이름을 입력해주세요.',
     alreadyRegistered: '이미 등록된 선수입니다.',
-    clubCreateHint: '새 클럽 탭이 선택되었습니다. 선수를 추가하면 클럽이 생성됩니다.',
+    clubCreateHint: '새 동호회 탭이 선택되었습니다. 선수를 추가하면 동호회가 생성됩니다.',
     noPlayerImport: '가져올 선수 명단이 없습니다.',
     importConfirmTitle: '선수 명단 일괄 추가',
     importConfirmMsg: '총 {count}명의 선수를 [{club}] 탭에 추가하시겠습니까? (중복 선수 자동 제외)',
@@ -1313,9 +1596,9 @@ export const translations = {
     pasteModalDesc: '카톡이나 메모장에서 복사한 선수 명단을 아래에 붙여넣으세요.\n(쉼표, 띄어쓰기, 줄바꿈으로 자동 구분되며 기존 선수와 중복된 이름은 제외됩니다.)',
     pastePlaceholder: '예시: 홍길동6, 2이순신 3강감찬...',
     registeredCount: '등록된 선수: {count}명',
-    deleteClubBtn: '클럽 삭제',
-    delClubTitle: '클럽 삭제',
-    delClubMsg: '[{club}] 클럽과 소속된 선수 {count}명을 모두 삭제하시겠습니까?',
+    deleteClubBtn: '동호회 삭제',
+    delClubTitle: '동호회 삭제',
+    delClubMsg: '[{club}] 동호회와 소속된 선수 {count}명을 모두 삭제하시겠습니까?',
     delete: '삭제',
     noPlayersInClub: '등록된 선수가 없습니다.',
     minPlayersReq: '최소 3명 이상 선택해주세요.',
@@ -1387,11 +1670,23 @@ export const translations = {
     selectSaveOption: '저장 및 출력 옵션 선택',
     saveGrid: '현황판(교차표) 이미지 저장',
     saveStandings: '상세 순위표 이미지 저장',
-    savePrintableScorecards: '심판 기록지 전체(모아찍기) 저장',
-    saveIndividualScorecards: '개별 경기 심판 기록지 (1장씩 저장)',
+    savePrintableScorecards: '심판 기록지 전체(모아찍기) 이미지 저장',
+    saveIndividualScorecards: '개별 경기 심판 기록지 (1장씩 이미지 저장)',
+    saveScorecardsPdfCurrent: '현재 조 심판 기록지 PDF 저장 (A4 · 4경기/장)',
+    saveScorecardsPdfAll: '전체 조 심판 기록지 일괄 PDF 저장 (A4 · 4경기/장)',
+    saveTourneyScorecardsPdf: '본선 경기 기록지 PDF 저장 (A4 · 4경기/장)',
+    pdfSaveDoneMsg: 'A4 PDF 저장 완료 (총 {cards}경기 · {pages}페이지)',
+    pdfNoMatchesMsg: 'PDF로 저장할 경기 기록지가 없습니다.',
+    pdfSaveFailed: 'PDF 저장 중 오류가 발생했습니다.',
     close: '닫기',
     groupNameInputTitle: '새 그룹(조) 이름 입력',
     groupNamePlaceholder: '예: 2조, B조, 4부리그 등',
+    renameGroupBtn: '✏️ 이름수정',
+    renameGroupModalTitle: '✏️ 조 이름 수정',
+    renameGroupModalDesc: '진행 중인 경기와 점수는 그대로 유지되며, 현황판·대진표·기록지·PDF에 새 조 이름이 즉시 반영됩니다.',
+    renameGroupPlaceholder: '새 조 이름 입력 (예: A조, 1조, 상위부)',
+    renameGroupDupMsg: '이미 같은 이름의 조가 있습니다. 다른 이름을 입력해 주세요.',
+    renameGroupSuccessMsg: '조 이름이 [{name}](으)로 수정되었습니다.',
     matchNumber: '제 {num}경기 | 심판: {ref}',
     gameNum: '{num}세트',
     waiting: '대기',
@@ -1418,7 +1713,7 @@ export const translations = {
     tourneySaveResultBtn: '결과 저장',
     tourneySelectWinnerRequired: '세트 점수를 입력하거나 승자를 선택해 주세요.',
     matchScorecardTitle: '{groupName} 경기 기록지',
-    matchRefAndTable: '심판: {ref} | 코트: ____',
+    matchRefAndTable: '심판: {ref} | 탁구대: ____',
     finalWinner: '최종 승자: ______________________ (서명)',
     tournamentSetupTitle: '{groupName} 설정',
     goToActiveGame: '대진표 →',
@@ -1447,7 +1742,7 @@ export const translations = {
     bracketLockedAlertDesc: '이미 대진표가 생성되어 명단이나 설정을 임의로 변경할 수 없습니다.\n이름·부수 오타는 [선수 관리 DB]에서 수정하면 자동 반영되며, 대진표를 새로 짜려면 먼저 [초기화]를 눌러주세요.',
     manualSec1Title: '👥 1. 공용 선수 관리 DB',
     manualS1B1Title: '전체 대회 공용 DB:',
-    manualS1B1Desc: '한 번 등록한 클럽과 선수 명단은 개설되는 모든 대회에서 공통으로 불러와 사용할 수 있습니다.',
+    manualS1B1Desc: '한 번 등록한 동호회와 선수 명단은 개설되는 모든 대회에서 공통으로 불러와 사용할 수 있습니다.',
     manualS1B2Title: '이름 앞 숫자(부수) 자동 정렬:',
     manualS1B2Desc: "이름과 부수를 적으면(예: '홍길동6', '1홍길동') 부수순 및 가나다순으로 자동 정렬됩니다.",
     manualS1B3Title: '오타 수정 일괄 반영:',
@@ -1551,7 +1846,7 @@ export const translations = {
     staffApplyPasswordConfirmPlaceholder: '비밀번호 한 번 더 입력',
     staffApplyRoleLabel: '희망 권한 등급 *',
     staffApplyNoteLabel: '소속 / 신청 메모 (선택)',
-    staffApplyNotePlaceholder: '예: 부여군탁구협회 경기이사, 클럽 총무 등',
+    staffApplyNotePlaceholder: '예: 부여군탁구협회 경기이사, 동호회 총무 등',
     staffApplySubmitBtn: '운영자·스태프 권한 신청하기',
     staffApplyingBtn: '신청 처리 중...',
     staffApplySwitchHint: '아직 운영자·스태프 계정이 없으신가요? ',
@@ -1593,6 +1888,7 @@ export const translations = {
     navRegistrationPending: '신청/조회/수정 ({count})',
     navBracketOverview: '전체 대진표 현황',
     navPlay: '대회보기',
+    navTableBoard: '테이블 현황',
     navResults: '대회 결과',
     tourneyDetailDefault: '대회 상세',
     formEditTitle: '✏️ 대회 현황 정보 수정',
@@ -1684,8 +1980,8 @@ export const translations = {
     regFormTitle: '✍️ 대회 참가 신청서',
     regFormDesc: '참가 신청 후 운영자가 승인하면 공용 선수 DB에 자동 등록되며 대진표 편성 대상에 포함됩니다.',
     regNameFieldLabel: '이름과 부수 * (예: 홍길동6 또는 1홍길동)',
-    regNamePlaceholder: '예: 홍길동6',
-    regClubFieldLabel: '소속 클럽 (미입력 시 기본클럽)',
+    regNamePlaceholder: '예: 홍길동',
+    regClubFieldLabel: '소속 동호회 (미입력 시 기본동호회)',
     regClubPlaceholder: '예: 굿뜨래',
     regTeamFieldLabel: '팀명 (단체전 출전 시 입력)',
     regTeamPlaceholder: '예: 부여',
@@ -1709,15 +2005,15 @@ export const translations = {
     regDoneGuestMsg: '[{name}] 님의 참가 신청이 접수되었습니다.\n운영자 승인 후 선수 DB 및 대진표에 자동 등록됩니다.',
     regLookupTitle: '🔍 참가 신청 내역 조회 및 수정',
     regLookupAdminDesc: '운영자 권한으로 이름만 입력하면 바로 조회 및 수정할 수 있습니다.',
-    regLookupGuestDesc: '신청 시 입력한 이름(부수 포함)과 4자리 비밀번호를 입력해 주세요.',
+    regLookupGuestDesc: '신청 시 입력한 성명과 4자리 비밀번호를 입력해 주세요.',
     regLookupNameLabel: '이름과 부수',
     regLookupPinLabel: '비밀번호 (숫자 4자리)',
     regLookupPinPlaceholder: '4자리 숫자',
     regLookupBtn: '신청 내역 조회하기',
-    regLookupEnterName: '조회할 이름(부수 포함)을 입력해 주세요.',
+    regLookupEnterName: '조회할 성명을 입력해 주세요.',
     regLookupEmptyTitle: '조회 결과 없음',
     regLookupEmptyAdmin: '해당 이름의 신청 내역을 찾을 수 없습니다.',
-    regLookupEmptyGuest: '이름(부수 포함) 또는 4자리 비밀번호가 일치하지 않습니다.',
+    regLookupEmptyGuest: '성명 또는 4자리 비밀번호가 일치하지 않습니다.',
     regDetailTitle: '📋 신청 상세 내역',
     regCancelBtn: '신청 취소',
     regEditRestrictedTitle: '수정 제한 안내',
@@ -1790,7 +2086,7 @@ export const translations = {
     scorerTag: '(진행자)',
     spectatorTag: '(관전)',
     shareResultBtn: '📤 결과 공유',
-    saveImageBtn: '⬇️ 이미지 저장',
+    saveImageBtn: '⬇️ 이미지 · PDF 저장',
     printResultBtn: '🖨️ 결과 인쇄',
     printPrepErr: '인쇄 화면 준비에 실패했습니다: {msg}',
     saveScorecardBtn: '기록지 저장(출력)',
@@ -1816,11 +2112,11 @@ export const translations = {
     wizErrMaxPerGroup: '리그전은 한 조당 최대 20명까지 권장합니다. (최소 {minGroups}개 조 필요)',
     wizPlanBreakdownItem: '{size}명 × {count}조',
     wizPlanSummary: '총 {count}개 조 생성 ({breakdown})',
-    wizBannerTitle: '🪄 자동 조 편성 마법사 (클럽 분산 · 부수 균등)',
+    wizBannerTitle: '🪄 자동 조 편성 마법사 (동호회 분산 · 부수 균등)',
     wizBannerDesc: '참가자 일괄 선택 후 조 개수/인원에 맞춰 세부 부수 기준 자동 랜덤 편성',
     wizOpenBtn: '열기 →',
     wizTitle: '🪄 자동 조 편성 마법사',
-    wizSubtitle: '세부 부수 우선 반영 · 스네이크 균등 배정 · 같은 클럽 분산',
+    wizSubtitle: '세부 부수 우선 반영 · 스네이크 균등 배정 · 같은 동호회 분산',
     wizStep1: '1. 선수 선택 ({count}명)',
     wizStep2: '2. 조 분할 · 옵션',
     wizStep3: '3. 미리보기 · 확정',
@@ -1828,7 +2124,7 @@ export const translations = {
     wizUnassignedBtn: '📋 미배정 전체 ({count}명)',
     wizAllDbBtn: '👥 DB 전체 ({count}명)',
     wizClearAllBtn: '✕ 전체 해제',
-    wizSearchPlaceholder: '이름, 부수, 클럽 검색...',
+    wizSearchPlaceholder: '이름, 부수, 동호회 검색...',
     wizToggleViewBtn: '현재 목록 토글',
     wizLockedHint: '🔒 이미 경기가 시작(잠금)된 조의 선수 {count}명은 중복 방지를 위해 선택에서 제외됩니다.',
     wizNoCandidates: '표시할 선수가 없습니다.',
@@ -1846,13 +2142,13 @@ export const translations = {
     wizRemainderNewGroup: '조 추가형 (조 1개 늘림)',
     wizGroupCountInputLabel: '생성할 조 개수 (최대 {max}개)',
     wizGroupCountPreset: '{count}개 조',
-    wizOptionsSecTitle: '2. 실력 균등 · 클럽 분산 옵션',
+    wizOptionsSecTitle: '2. 실력 균등 · 동호회 분산 옵션',
     wizBalanceTitle: '⚖️ 부수 균등 배정 (스네이크 + 동급 랜덤)',
     wizBalanceDesc: '켜면 부수별 스네이크로 실력을 균등 배분, 끄면 완전 랜덤 배정',
     wizDetailTitle: '🔒 세부 부수 우선 반영 (낮을수록 상위 실력)',
-    wizDetailDesc: '세부 부수(예: 7.2 > 7.7) 우선, 미입력 시 이름 부수(\'+\'는 .2 상위 / 일반 .5) 적용',
-    wizClubTitle: '🏢 같은 클럽 분산 배치 (기본클럽 제외)',
-    wizClubDesc: '같은 소속 클럽 선수가 가급적 서로 다른 조에 배치되도록 자동 조정',
+    wizDetailDesc: '세부 부수(예: 7.2 > 7.7) 우선, 미입력 시 부수(\'+\'는 .0 최상위 / 일반 .5) 적용',
+    wizClubTitle: '🏢 같은 동호회 분산 배치 (기본동호회 제외)',
+    wizClubDesc: '같은 소속 동호회 선수가 가급적 서로 다른 조에 배치되도록 자동 조정',
     wizNamingSecTitle: '3. 조 이름 형식 및 반영 방식',
     wizNamingNum: '숫자형 (1조, 2조...)',
     wizNamingAlpha: '알파벳형 (A조, B조...)',
@@ -1862,14 +2158,14 @@ export const translations = {
     wizPreviewBtn: '🎲 자동 편성 미리보기 →',
     wizConfigCheckTitle: '편성 설정 확인',
     wizPreviewSummary: '총 {groups}개 조 · {players}명 편성됨',
-    wizNoConflicts: '✓ 모든 조 클럽 중복 없음 (분산 완료)',
-    wizHasConflicts: '⚠️ 불가피한 동클럽 중복 {count}쌍 (터치로 맞교환 가능)',
+    wizNoConflicts: '✓ 모든 조 동호회 중복 없음 (분산 완료)',
+    wizHasConflicts: '⚠️ 불가피한 같은 동호회 중복 {count}쌍 (터치로 맞교환 가능)',
     wizRedrawBtn: '🎲 다시 추첨',
     wizSwapSelectedHint: '🔄 [{group}] {player} 선택됨 — 맞바꿀 다른 조 선수를 터치하세요. (다시 터치 시 취소)',
     wizSwapDefaultHint: '※ 선수를 터치한 뒤 다른 조의 선수를 터치하면 자리를 즉시 맞교환할 수 있습니다.',
     wizAvgRating: '평균 {avg}',
-    wizConflictBadge: '⚠️ 동클럽: {list}',
-    wizClubOkBadge: '✓ 클럽 분산',
+    wizConflictBadge: '⚠️ 같은 동호회: {list}',
+    wizClubOkBadge: '✓ 동호회 분산',
     wizBackToConfigBtn: '← 설정 수정',
     wizConfirmApplyBtn: '✅ 이대로 조 편성 확정',
     wizDoneTitle: '자동 조 편성 완료',
@@ -1877,18 +2173,18 @@ export const translations = {
     // --- 선수 간편 PIN 인증 · 선수 DB 지정 진행자 · 본인 경기 입력 ---
     playerScorerAllBanner: '✍️ 지정 진행자 모드 ({name}) — 전체 경기 점수·승자 입력 가능',
     playerScorerOwnBanner: '🎯 선수 본인 입력 모드 ({name}) — 본인이 출전한 경기만 입력 가능',
-    playerQuickLoginBtn: '🎯 참가선수 로그인',
+    playerQuickLoginBtn: '🎯 참가선수 로그인(셀프점수입력)',
     playerLoginTab: '🎯 참가선수 로그인 (PIN)',
     staffLoginTab: '🛡️ 운영자 · 스태프',
-    playerLoginDesc: '참가 신청 시 등록한 이름(부수 포함)과 4자리 PIN 번호(또는 등록된 휴대폰 뒷 4자리)로 로그인하여 본인 출전 경기의 점수를 입력할 수 있습니다.',
-    playerLoginNameLabel: '참가선수 이름과 부수 (예: 홍길동6)',
-    playerLoginPinLabel: '4자리 PIN 번호 (또는 휴대폰 뒷 4자리)',
+    playerLoginDesc: '참가 신청 또는 선수 DB에 등록된 성명과 4자리 PIN 번호로 로그인하여 본인 출전 경기의 점수를 입력할 수 있습니다.',
+    playerLoginNameLabel: '참가선수 성명 (예: 박상일)',
+    playerLoginPinLabel: '간편인증 4자리 PIN 번호',
     playerLoginPinPlaceholder: '숫자 4자리 입력',
     playerLoginSubmitBtn: '참가선수 로그인',
-    playerLoginEnterBoth: '이름(부수 포함)과 4자리 숫자 PIN 번호를 모두 입력해 주세요.',
+    playerLoginEnterBoth: '성명과 4자리 숫자 PIN 번호를 모두 입력해 주세요.',
     playerLoginPendingMsg: '[{name}] 님은 아직 운영자 승인 대기 상태입니다. 승인 후 점수 입력이 가능합니다.',
     playerLoginDisabledMsg: '현재 이 대회는 참가 선수 본인 경기 점수 입력이 비활성화되어 있습니다.',
-    playerLoginNotFoundMsg: '이름(부수 포함) 또는 4자리 PIN 번호가 일치하지 않습니다.\n참가 신청 PIN 또는 휴대폰 뒷 4자리를 확인해 주세요.',
+    playerLoginNotFoundMsg: '성명 또는 4자리 PIN 번호가 일치하지 않습니다.\n참가 신청 PIN 또는 휴대폰 뒷 4자리를 확인해 주세요.',
     playerLoginSuccessTitle: '간편 인증 완료',
     playerLoginSuccessAll: '[{name}] 님이 지정 진행자(전체 경기 입력)로 인증되었습니다.',
     playerLoginSuccessOwn: '[{name}] 님으로 인증되었습니다.\n본인이 출전한 경기의 점수·승자만 입력할 수 있습니다.',
@@ -1906,17 +2202,20 @@ export const translations = {
     playerScorerToggleLabel: '선수 DB 지정 진행자 권한 부여',
     playerScorerScopeAll: '전체 경기 진행 (대회 전체)',
     playerScorerScopeOwn: '본인 출전 경기만 입력',
-    playerScorerPinLabel: '간편인증 4자리 PIN (미입력 시 휴대폰 뒷 4자리 적용)',
+    playerScorerPinLabel: '간편인증 4자리 PIN 번호 (셀프 점수 입력 · 신청 조회용)',
     playerScorerPinPlaceholder: '숫자 4자리',
     usePhoneLast4Btn: '📱 휴대폰 뒷 4자리 적용',
     phoneLast4MissingMsg: '먼저 연락처(휴대폰 번호)를 4자리 이상 입력해 주세요.',
-    scorerPinRequiredMsg: '진행자 권한을 부여하려면 4자리 PIN 번호 또는 휴대폰 번호를 입력해 주세요.',
+    scorerPinRequiredMsg: '진행자 권한을 부여하려면 4자리 숫자 PIN 번호를 입력해 주세요.',
     scorerBadgeAll: '✍️ 진행자(전체)',
     scorerBadgeOwn: '🎯 진행자(본인)',
     formAllowSelfScoreTitle: '🎯 참가 선수 본인 경기 점수 입력 허용 (간편 PIN)',
     formAllowSelfScoreDesc: 'ON: 참가 선수가 이름 + 4자리 PIN(또는 휴대폰 뒷 4자리)으로 본인 출전 경기만 점수 입력 가능',
     overviewSelfScoreOn: '🎯 선수 본인 점수입력 허용',
     overviewSelfScoreOff: '🔒 운영진 전용 점수입력',
+    overviewTableBoardOn: '🏓 테이블 현황판 ON',
+    formEnableTableBoardTitle: '🏓 테이블 현황 관리(코트 배정판) 사용',
+    formEnableTableBoardDesc: 'ON: 경기장 테이블 구조도, 경기 매칭·자동 호출, 전광판 현황판 탭을 활성화합니다.',
     regPinLabelEnhanced: '간편인증 PIN (숫자 4자리 · 조회/수정 및 본인 경기 점수 입력용) *',
     regPinAutoHint: '※ 휴대폰 번호를 입력하면 [휴대폰 뒷 4자리 적용] 버튼으로 간편하게 설정할 수 있습니다.',
     leagueSelfScoreToggleTitle: '🎯 참가자 전체 본인 경기 진행자 권한 (리그전)',
@@ -1959,7 +2258,64 @@ export const translations = {
     reopenTourneyConfirmMsg: '[{name}] 대회의 종료 잠금을 해제하고 다시 수정 가능 상태로 전환하시겠습니까?',
     reopenTourneyDoneTitle: '잠금 해제 완료',
     reopenTourneyDoneMsg: '[{name}] 대회가 다시 수정 가능한 상태로 전환되었습니다.',
-    goToResultsBtn: '🏆 대회 결과 보기'
+    goToResultsBtn: '🏆 대회 결과 보기',
+    // --- 점수 입력 5분 자동 잠금 & 하이브리드 운영자 수동 잠금/해제 ---
+    autoLockOptionLabel: '⏱️ 자동 잠금: {val}',
+    autoLockMinutesVal: '{mins}분',
+    autoLockSecondsVal: '{secs}초',
+    autoLockOffVal: '끄기',
+    formAutoLockTitle: '⏱️ 참가자 점수 입력 후 자동 잠금 시간 (하이브리드)',
+    formAutoLockDesc: '참가자가 점수를 처음 입력한 뒤 설정 시간이 지나면 자동으로 수정이 잠깁니다. 운영자는 언제든 수동 잠금·해제가 가능합니다.',
+    matchLockBadgeManual: '🔒 운영자 잠금',
+    matchLockBadgeAuto: '🔒 자동 잠금',
+    matchLockBadgeUnlocked: '🔓 잠금 해제됨',
+    matchLockCountdownMin: '⏳ {mins}분 후 잠금',
+    matchLockCountdownSec: '⏳ {secs}초 후 잠금',
+    matchLockBtn: '🔒 잠금',
+    matchUnlockBtn: '🔓 잠금 해제',
+    batchLockCompletedBtn: '🔒 완료경기 일괄잠금 ({count})',
+    batchUnlockGroupBtn: '🔓 조 전체 잠금해제 ({count})',
+    batchLockDoneMsg: '완료된 {count}개 경기를 잠금 처리했습니다.',
+    batchUnlockDoneMsg: '잠겨 있던 {count}개 경기의 잠금을 해제했습니다.',
+    matchScoreLockedTitle: '점수 수정 잠금 안내',
+    matchScoreLockedAlert: '점수 입력 후 제한 시간({mins}분)이 지났거나 운영자가 확정 잠금 처리한 경기입니다.\n수정이 필요하면 운영자에게 잠금 해제를 요청해 주세요.',
+    matchScoreLockedManualAlert: '운영자가 확정 잠금 처리한 경기입니다.\n수정이 필요하면 운영자에게 잠금 해제를 요청해 주세요.',
+    tourneyModalLockStatusManual: '🔒 운영자 수동 잠금 상태 (참가자 수정 불가)',
+    tourneyModalLockStatusAuto: '🔒 {mins}분 경과로 자동 잠금 상태 (참가자 수정 불가)',
+    tourneyModalLockStatusUnlocked: '🔓 운영자가 잠금을 해제함 (참가자 재입력 시 {mins}분 후 재잠금)',
+    tourneyModalLockStatusCountdown: '⏳ 참가자 수정 가능 ({time} 후 자동 잠금)',
+    tourneyModalManualLockBtn: '🔒 운영자 확인 · 즉시 잠금',
+    tourneyModalManualUnlockBtn: '🔓 참가자 수정 잠금 해제',
+    tourneyMatchLockedDone: '경기가 잠금 처리되었습니다. (운영자는 언제든 수정 가능)',
+    tourneyMatchUnlockedDone: '경기 잠금이 해제되었습니다. 참가자가 다시 수정할 수 있습니다.',
+    // --- v10-1 단체전 · 다중부서 · 4대 최적화 ---
+    navOperation: '구조화·매칭',
+    createEnhancedTourneyBtn: '+ 단체전·오픈 개설',
+    teamDivisionBtn: '🤝 단체전 · 다중부서 통합 진행',
+    enhancedTourneyBadge: '🏆 오픈·다중부서',
+    quickIndBadge: '⚡ 약식 개인전',
+    quickTeamBadge: '🤝 약식 단체전',
+    refreshListBtn: '🔄 목록 새로고침',
+    refreshBoardBtn: '🔄 새로고침',
+    liveSyncOn: '● 실시간 ON',
+    liveSyncOff: '○ 실시간 OFF',
+    savingInProgress: '저장 중...',
+    savedToastMsg: '✓ 저장 완료',
+    offlineRetryMsg: '⚠️ 통신 지연 — 잠시 후 다시 시도해 주세요',
+    regModeEnhancedTab: '🤝 단체전·부서별 신청 (v10-1)',
+    regModeLegacyTab: '📋 기존 간편 신청·조회·승인',
+    // --- 참가신청 마감 · 신청조회/수정 마감 ---
+    regClosedBadge: '🔒 신청 마감',
+    regEditClosedBadge: '🔒 조회·수정 마감',
+    regDeadlineLabel: '참가신청 자동 마감 일시',
+    regEditDeadlineLabel: '조회·수정 자동 마감 일시',
+    regClosedNoticeTitle: '참가신청 마감 안내',
+    regClosedNoticeMsg: '참가신청이 마감되어 신규 신청할 수 없습니다.',
+    regEditClosedNoticeTitle: '조회·수정 마감 안내',
+    regEditClosedNoticeMsg: '신청 조회 및 수정·취소가 마감되었습니다. 변경 문의는 운영자에게 연락해 주세요.',
+    regControlSavedMsg: '마감 설정이 저장되었습니다.',
+    regControlSaveErr: '마감 설정 저장 중 오류가 발생했습니다: {msg}',
+    regDeadlineInvalidMsg: '날짜 형식을 확인해 주세요. (예: 2026-12-25 또는 2026-12-25 18:00)'
   },
   en: {
     appName: 'Table Tennis Live Manager',
@@ -2001,7 +2357,7 @@ export const translations = {
     playerTeamPlaceholder: 'e.g., Buyeo (Optional)',
     playerDetailRatingLabel: 'Detail Rating (0.0 ~ 9.9 · Admin Only)',
     playerDetailRatingPlaceholder: 'e.g., 7.2 (Lower number = higher skill)',
-    playerDetailRatingGuide: '※ Lower number means higher skill (.0 top · .5 average · .9 lower / e.g., 7.2 is stronger than 7.7; "+" in name counts as upper .2).',
+    playerDetailRatingGuide: '※ Lower number means higher skill (.0 top · .5 average · .9 lower / e.g., 7.2 is stronger than 7.7; "+" marks the top .0 of that division, e.g., 5+ = 5.0).',
     autoGroupBtn: '🪄 Auto Group',
     playerNoteLabel: 'Note',
     playerNotePlaceholder: 'Additional notes',
@@ -2100,11 +2456,23 @@ export const translations = {
     selectSaveOption: 'Select Export Option',
     saveGrid: 'Save Matrix Board Image',
     saveStandings: 'Save Standings Image',
-    savePrintableScorecards: 'Save All Scorecards (Combined)',
-    saveIndividualScorecards: 'Save Individual Scorecards',
+    savePrintableScorecards: 'Save All Scorecards (Combined Image)',
+    saveIndividualScorecards: 'Save Individual Scorecards (Images)',
+    saveScorecardsPdfCurrent: 'Save Group Scorecards PDF (A4 · 4/page)',
+    saveScorecardsPdfAll: 'Save ALL Groups Scorecards PDF (A4 · 4/page)',
+    saveTourneyScorecardsPdf: 'Save Bracket Scorecards PDF (A4 · 4/page)',
+    pdfSaveDoneMsg: 'A4 PDF saved ({cards} matches · {pages} pages)',
+    pdfNoMatchesMsg: 'No match scorecards available to export as PDF.',
+    pdfSaveFailed: 'Failed to save PDF.',
     close: 'Close',
     groupNameInputTitle: 'New Group Name',
     groupNamePlaceholder: 'e.g., Group 2, Group B',
+    renameGroupBtn: '✏️ Rename',
+    renameGroupModalTitle: '✏️ Rename Group',
+    renameGroupModalDesc: 'In-progress matches and scores are preserved. The new name updates boards, brackets, scorecards, and PDFs immediately.',
+    renameGroupPlaceholder: 'Enter new group name',
+    renameGroupDupMsg: 'A group with this name already exists. Please enter a different name.',
+    renameGroupSuccessMsg: 'Group renamed to [{name}].',
     matchNumber: 'Match {num} | Ref: {ref}',
     gameNum: 'Set {num}',
     waiting: 'TBD',
@@ -2306,6 +2674,7 @@ export const translations = {
     navRegistrationPending: 'Register / Check ({count})',
     navBracketOverview: 'All Brackets',
     navPlay: 'Live Play',
+    navTableBoard: 'Tables',
     navResults: 'Results',
     tourneyDetailDefault: 'Tournament Details',
     formEditTitle: '✏️ Edit Tournament Info',
@@ -2397,7 +2766,7 @@ export const translations = {
     regFormTitle: '✍️ Tournament Registration Form',
     regFormDesc: 'Once approved by an operator, you are automatically added to the Global Player DB and eligible for brackets.',
     regNameFieldLabel: 'Name & Division * (e.g., Hong6 or 1John)',
-    regNamePlaceholder: 'e.g., Hong6',
+    regNamePlaceholder: 'e.g., Hong',
     regClubFieldLabel: 'Club (Leave blank for Default Club)',
     regClubPlaceholder: 'e.g., Goodtrae',
     regTeamFieldLabel: 'Team Name (For Team Events)',
@@ -2422,12 +2791,12 @@ export const translations = {
     regDoneGuestMsg: 'Registration submitted for [{name}].\nYou will be added to the Player DB once approved by an operator.',
     regLookupTitle: '🔍 Check & Edit Registration',
     regLookupAdminDesc: 'As an operator, enter only the name to check or edit.',
-    regLookupGuestDesc: 'Enter the name (with division) and 4-digit PIN used when registering.',
+    regLookupGuestDesc: 'Enter the name and 4-digit PIN used when registering.',
     regLookupNameLabel: 'Name & Division',
     regLookupPinLabel: '4-Digit PIN',
     regLookupPinPlaceholder: '4 digits',
     regLookupBtn: 'Look Up Registration',
-    regLookupEnterName: 'Please enter the name (with division) to look up.',
+    regLookupEnterName: 'Please enter the name to look up.',
     regLookupEmptyTitle: 'Not Found',
     regLookupEmptyAdmin: 'No registration found under that name.',
     regLookupEmptyGuest: 'Name or 4-digit PIN does not match.',
@@ -2503,7 +2872,7 @@ export const translations = {
     scorerTag: '(Scorer)',
     spectatorTag: '(View)',
     shareResultBtn: '📤 Share',
-    saveImageBtn: '⬇️ Save Image',
+    saveImageBtn: '⬇️ Save Image / PDF',
     printResultBtn: '🖨️ Print',
     printPrepErr: 'Failed to prepare print view: {msg}',
     saveScorecardBtn: 'Save Scorecard',
@@ -2563,7 +2932,7 @@ export const translations = {
     wizBalanceTitle: '⚖️ Skill Balance (Snake + Random within Tier)',
     wizBalanceDesc: 'ON balances skill via snake seeding; OFF assigns purely randomly',
     wizDetailTitle: '🔒 Use Detail Rating First (Lower = Stronger)',
-    wizDetailDesc: 'Uses detail rating (e.g., 7.2 > 7.7) first; falls back to name division (\'+\'=.2, normal=.5)',
+    wizDetailDesc: 'Uses detail rating (e.g., 7.2 > 7.7) first; falls back to name division (\'+\'=.0 top, normal=.5)',
     wizClubTitle: '🏢 Separate Same Club (Excludes Default Club)',
     wizClubDesc: 'Automatically minimizes teammates from the same club in the same group',
     wizNamingSecTitle: '3. Group Naming & Apply Mode',
@@ -2590,15 +2959,15 @@ export const translations = {
     // --- Player Quick PIN Auth · DB Designated Scorer · Own Match Scoring ---
     playerScorerAllBanner: '✍️ Designated Scorer ({name}) — Can score all matches',
     playerScorerOwnBanner: '🎯 Player Self-Score ({name}) — Own matches only',
-    playerQuickLoginBtn: '🎯 Player Login',
+    playerQuickLoginBtn: '🎯 Player Login (Self-Score)',
     playerLoginTab: '🎯 Player Login (PIN)',
     staffLoginTab: '🛡️ Staff Login',
-    playerLoginDesc: 'Log in with your registered name (with division) and 4-digit PIN (or last 4 digits of your phone) to score your own matches.',
-    playerLoginNameLabel: 'Player Name & Division (e.g., Hong6)',
+    playerLoginDesc: 'Log in with your registered name and 4-digit PIN (or last 4 digits of your phone) to score your own matches.',
+    playerLoginNameLabel: 'Player Name (e.g., Hong)',
     playerLoginPinLabel: '4-Digit PIN (or Phone Last 4)',
     playerLoginPinPlaceholder: '4 digits',
     playerLoginSubmitBtn: 'Player Login',
-    playerLoginEnterBoth: 'Please enter both name (with division) and a 4-digit PIN.',
+    playerLoginEnterBoth: 'Please enter both name and a 4-digit PIN.',
     playerLoginPendingMsg: '[{name}] is still pending operator approval.',
     playerLoginDisabledMsg: 'Player self-scoring is currently disabled for this tournament.',
     playerLoginNotFoundMsg: 'Name or 4-digit PIN does not match.\nCheck your registration PIN or phone last 4 digits.',
@@ -2630,6 +2999,9 @@ export const translations = {
     formAllowSelfScoreDesc: 'ON: Approved players can score their own matches using Name + 4-digit PIN',
     overviewSelfScoreOn: '🎯 Self-Scoring ON',
     overviewSelfScoreOff: '🔒 Staff Scoring Only',
+    overviewTableBoardOn: '🏓 Table Board ON',
+    formEnableTableBoardTitle: '🏓 Enable Table Board (Court Manager)',
+    formEnableTableBoardDesc: 'ON: Enables interactive venue table map, auto-queue calling, and scoreboard view.',
     regPinLabelEnhanced: '4-Digit PIN (For Lookup/Edit & Own Match Scoring) *',
     regPinAutoHint: '※ Enter your phone number and tap [Use Phone Last 4] for quick setup.',
     leagueSelfScoreToggleTitle: '🎯 All Players Own-Match Scorer Permission (League)',
@@ -2672,7 +3044,64 @@ export const translations = {
     reopenTourneyConfirmMsg: 'Unlock [{name}] and allow editing again?',
     reopenTourneyDoneTitle: 'Tournament Unlocked',
     reopenTourneyDoneMsg: '[{name}] is now open for editing again.',
-    goToResultsBtn: '🏆 View Results'
+    goToResultsBtn: '🏆 View Results',
+    // --- 5-Minute Auto Score Lock & Hybrid Operator Lock/Unlock ---
+    autoLockOptionLabel: '⏱️ Auto-Lock: {val}',
+    autoLockMinutesVal: '{mins}m',
+    autoLockSecondsVal: '{secs}s',
+    autoLockOffVal: 'OFF',
+    formAutoLockTitle: '⏱️ Auto-Lock Timer After Player Score Entry (Hybrid)',
+    formAutoLockDesc: 'Automatically locks player score edits after the set time. Operators can manually lock or unlock any match anytime.',
+    matchLockBadgeManual: '🔒 Locked',
+    matchLockBadgeAuto: '🔒 Auto-Locked',
+    matchLockBadgeUnlocked: '🔓 Unlocked',
+    matchLockCountdownMin: '⏳ Locks in {mins}m',
+    matchLockCountdownSec: '⏳ Locks in {secs}s',
+    matchLockBtn: '🔒 Lock',
+    matchUnlockBtn: '🔓 Unlock',
+    batchLockCompletedBtn: '🔒 Lock Completed ({count})',
+    batchUnlockGroupBtn: '🔓 Unlock All ({count})',
+    batchLockDoneMsg: 'Locked {count} completed matches.',
+    batchUnlockDoneMsg: 'Unlocked {count} locked matches.',
+    matchScoreLockedTitle: 'Score Locked',
+    matchScoreLockedAlert: 'This match is locked because the {mins}-minute edit window expired or an operator confirmed it.\nPlease ask an operator to unlock it if a correction is needed.',
+    matchScoreLockedManualAlert: 'This match was locked by an operator.\nPlease ask an operator to unlock it if a correction is needed.',
+    tourneyModalLockStatusManual: '🔒 Manually locked by operator (Player edit blocked)',
+    tourneyModalLockStatusAuto: '🔒 Auto-locked after {mins}m (Player edit blocked)',
+    tourneyModalLockStatusUnlocked: '🔓 Unlocked by operator (Re-locks {mins}m after next player edit)',
+    tourneyModalLockStatusCountdown: '⏳ Player editable (Auto-locks in {time})',
+    tourneyModalManualLockBtn: '🔒 Confirm & Lock Now',
+    tourneyModalManualUnlockBtn: '🔓 Unlock for Player Edit',
+    tourneyMatchLockedDone: 'Match locked for players (operators can still edit anytime).',
+    tourneyMatchUnlockedDone: 'Match unlocked. Players can edit this match again.',
+    // --- v10-1 Team Events · Multi-Division · Optimization ---
+    navOperation: 'Setup·Match',
+    createEnhancedTourneyBtn: '+ Team / Open Event',
+    teamDivisionBtn: '🤝 Team & Multi-Division Play',
+    enhancedTourneyBadge: '🏆 Open · Multi-Div',
+    quickIndBadge: '⚡ Quick Singles',
+    quickTeamBadge: '🤝 Quick Team',
+    refreshListBtn: '🔄 Refresh List',
+    refreshBoardBtn: '🔄 Refresh',
+    liveSyncOn: '● Live ON',
+    liveSyncOff: '○ Live OFF',
+    savingInProgress: 'Saving...',
+    savedToastMsg: '✓ Saved',
+    offlineRetryMsg: '⚠️ Network slow — please retry',
+    regModeEnhancedTab: '🤝 Team / Division Reg (v10-1)',
+    regModeLegacyTab: '📋 Classic Quick Reg & Lookup',
+    // --- Registration & Lookup/Edit Closing ---
+    regClosedBadge: '🔒 Reg Closed',
+    regEditClosedBadge: '🔒 Edit Closed',
+    regDeadlineLabel: 'Auto-Close Registration At',
+    regEditDeadlineLabel: 'Auto-Close Lookup/Edit At',
+    regClosedNoticeTitle: 'Registration Closed',
+    regClosedNoticeMsg: 'New registrations are currently closed.',
+    regEditClosedNoticeTitle: 'Lookup / Edit Closed',
+    regEditClosedNoticeMsg: 'Registration lookup, editing, and cancellation are closed. Please contact an operator for changes.',
+    regControlSavedMsg: 'Closing settings saved.',
+    regControlSaveErr: 'Failed to save closing settings: {msg}',
+    regDeadlineInvalidMsg: 'Please check the date format (e.g., 2026-12-25 or 2026-12-25 18:00).'
   }
 };
 
@@ -3370,7 +3799,7 @@ export const styles = StyleSheet.create({
   },
   actionBtn: { justifyContent: 'center', alignItems: 'center' },
 
-  // --- 클럽 탭 & 선수 DB 카드 ---
+  // --- 동호회 탭 & 선수 DB 카드 ---
   clubTabChip: {
     paddingHorizontal: 13,
     paddingVertical: 6,
