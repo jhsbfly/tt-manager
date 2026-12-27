@@ -1,0 +1,334 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isNonAnonymousUser() {
+      return isSignedIn()
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function authEmail() {
+      return isSignedIn() ? request.auth.token.get('email', '') : '';
+    }
+
+    function userDocExists() {
+      return isNonAnonymousUser()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userDocData() {
+      return userDocExists()
+        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data
+        : {};
+    }
+
+    function userRole() {
+      return userDocData().get('role', 'spectator');
+    }
+
+    function isSuperAdmin() {
+      return isNonAnonymousUser() && (
+        authEmail() == 'jhsbfly@naver.com'
+        || userRole() == 'superAdmin'
+        || userRole() == 'superadmin'
+      );
+    }
+
+    function isAdmin() {
+      return isSuperAdmin()
+        || userRole() == 'admin'
+        || userDocData().get('isAdmin', false) == true;
+    }
+
+    function isStaff() {
+      return isAdmin()
+        || userRole() == 'scorer'
+        || userRole() == 'staff'
+        || userDocData().get('isFullModerator', false) == true;
+    }
+
+    function tourneyExists(tournamentId) {
+      return exists(/databases/$(database)/documents/tournaments/$(tournamentId));
+    }
+
+    function tourneyData(tournamentId) {
+      return get(/databases/$(database)/documents/tournaments/$(tournamentId)).data;
+    }
+
+    // isClosed 등 필드가 없는 신규/기존 문서에서도 평가 오류가 나지 않도록 .get() 사용
+    function isTourneyOpen(tournamentId) {
+      return tourneyExists(tournamentId)
+        && tourneyData(tournamentId).get('isClosed', false) != true;
+    }
+
+    // 마감 시각 검증 (Fail-Closed: 숫자 타입이 아니면 차단, 0/null은 마감 미설정 허용)
+    function isBeforeDeadline(deadlineMs) {
+      return deadlineMs == null
+        || (deadlineMs is number && (deadlineMs <= 0 || request.time.toMillis() < deadlineMs));
+    }
+
+    function isRegOpen(tournamentId) {
+      let d = tourneyData(tournamentId);
+      return tourneyExists(tournamentId)
+        && d.get('isClosed', false) != true
+        && d.get('registrationClosed', false) != true
+        && d.get('details', {}).get('registrationClosed', false) != true
+        && isBeforeDeadline(d.get('registrationDeadlineMs', 0));
+    }
+
+    function isRegEditOpen(tournamentId) {
+      let d = tourneyData(tournamentId);
+      return tourneyExists(tournamentId)
+        && d.get('isClosed', false) != true
+        && d.get('registrationEditClosed', false) != true
+        && d.get('details', {}).get('registrationEditClosed', false) != true
+        && isBeforeDeadline(d.get('registrationEditDeadlineMs', 0));
+    }
+
+    function allowsSelfScore(tournamentId) {
+      let d = tourneyData(tournamentId);
+      return d.get('allowSelfScoring', true) != false
+        && d.get('details', {}).get('allowPlayerSelfScore', true) != false;
+    }
+
+    // 1. 사용자 등급 및 운영자·스태프 권한 신청 (users/{uid})
+    //    - 기존 admin/scorer/superAdmin이 실수로 신청 제출 시 권한 강등되는 사고 원천 차단
+    match /users/{uid} {
+      allow read: if isSuperAdmin() || (isNonAnonymousUser() && request.auth.uid == uid);
+      allow create: if isSuperAdmin()
+        || (
+          isNonAnonymousUser()
+          && request.auth.uid == uid
+          && request.resource.data.get('role', '') == 'spectator'
+          && request.resource.data.get('requestStatus', '') == 'pending'
+          && request.resource.data.get('isAdmin', false) == false
+          && request.resource.data.get('isFullModerator', false) == false
+        );
+      allow update: if isSuperAdmin()
+        || (
+          isNonAnonymousUser()
+          && request.auth.uid == uid
+          && resource.data.get('role', 'spectator') == 'spectator'
+          && request.resource.data.get('role', '') == 'spectator'
+          && request.resource.data.get('requestStatus', '') == 'pending'
+          && request.resource.data.get('isAdmin', false) == false
+          && request.resource.data.get('isFullModerator', false) == false
+        );
+      allow delete: if isSuperAdmin();
+    }
+
+    // 2. 전체 대회 공용 선수 관리 DB & 구장 프리셋 (global/{docId})
+    //    - 익명 인증 포함 앱 로그인 세션에만 읽기 허용 (외부 비인증 REST 직접 크롤링 차단)
+    match /global/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
+    // 2-B. v14.2 공용 선수 DB 사전 회원(선수) 등록 신청 (player_member_requests/{reqId})
+    //      - 일반 방문자(익명 인증 포함)는 본인 신청서 생성 및 승인 대기(pending) 중 본인 신청 수정·취소만 가능
+    //      - 운영자 승인 시에만 global/playerDb에 정식 반영되어 공용 DB 무결성 100% 보호
+    match /player_member_requests/{reqId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin()
+        || (
+          isSignedIn()
+          && request.resource.data.get('status', '') == 'pending'
+          && request.resource.data.get('createdByUid', '') == request.auth.uid
+        );
+      allow update: if isAdmin()
+        || (
+          isSignedIn()
+          && resource.data.get('status', '') == 'pending'
+          && resource.data.get('createdByUid', '') == request.auth.uid
+          && request.resource.data.get('status', '') == 'pending'
+        );
+      allow delete: if isAdmin()
+        || (
+          isSignedIn()
+          && resource.data.get('status', '') == 'pending'
+          && resource.data.get('createdByUid', '') == request.auth.uid
+        );
+    }
+
+    // 3. 대회 메인 문서 및 서브컬렉션
+    match /tournaments/{tournamentId} {
+      allow read: if true;
+      allow create: if isAdmin();
+      allow delete: if isSuperAdmin()
+        || (isAdmin() && resource.data.get('isClosed', false) != true);
+
+      allow update: if isSuperAdmin()
+        || (isAdmin() && resource.data.get('isClosed', false) != true)
+        || (
+          resource.data.get('isClosed', false) != true
+          && isStaff()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'leagueSessions', 'tourneySessions', 'updatedAt'
+          ])
+        )
+        || (
+          isSignedIn()
+          && resource.data.get('isClosed', false) != true
+          && (
+            (
+              resource.data.get('registrationClosed', false) != true
+              && resource.data.get('details', {}).get('registrationClosed', false) != true
+              && isBeforeDeadline(resource.data.get('registrationDeadlineMs', 0))
+            )
+            || (
+              resource.data.get('registrationEditClosed', false) != true
+              && resource.data.get('details', {}).get('registrationEditClosed', false) != true
+              && isBeforeDeadline(resource.data.get('registrationEditDeadlineMs', 0))
+            )
+          )
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'registrations', 'updatedAt'
+          ])
+        )
+        || (
+          isSignedIn()
+          && resource.data.get('isClosed', false) != true
+          && resource.data.get('allowSelfScoring', true) != false
+          && resource.data.get('details', {}).get('allowPlayerSelfScore', true) != false
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'leagueSessions', 'tourneySessions', 'updatedAt'
+          ])
+        );
+
+      // v12 포스터·첨부 이미지 및 v13.4 상장 서식 전용 서브컬렉션 (메인 문서 1MB 한도 보호)
+      match /assets/{assetId} {
+        allow read: if true;
+        allow write: if isSuperAdmin() || (isAdmin() && (isTourneyOpen(tournamentId) || assetId == 'certificate'));
+      }
+
+      // 통합 참가 신청 원본 (개인전 / 단체전)
+      // - 삭제는 운영자 또는 본인이 생성한(createdByUid 일치) 승인대기 건만 허용 (타인 신청서 무단 삭제 차단)
+      match /entries_individual/{entryId} {
+        allow read: if true;
+        allow create: if isTourneyOpen(tournamentId)
+          && (isAdmin() || (isSignedIn() && isRegOpen(tournamentId)));
+        allow update: if isAdmin() && isTourneyOpen(tournamentId);
+        allow delete: if isTourneyOpen(tournamentId)
+          && (
+            isAdmin()
+            || (
+              isSignedIn()
+              && resource.data.get('status', '') == 'pending'
+              && isRegEditOpen(tournamentId)
+              && resource.data.get('createdByUid', '') == request.auth.uid
+            )
+          );
+      }
+
+      match /entries_team/{entryId} {
+        allow read: if true;
+        allow create: if isTourneyOpen(tournamentId)
+          && (isAdmin() || (isSignedIn() && isRegOpen(tournamentId)));
+        allow update: if isAdmin() && isTourneyOpen(tournamentId);
+        allow delete: if isTourneyOpen(tournamentId)
+          && (
+            isAdmin()
+            || (
+              isSignedIn()
+              && resource.data.get('status', '') == 'pending'
+              && isRegEditOpen(tournamentId)
+              && resource.data.get('createdByUid', '') == request.auth.uid
+            )
+          );
+      }
+
+      // 조 배정 및 당일 기권·현장추가·팀원교체·부수정정 -> 운영자 전용
+      match /group_assignments/{structureId} {
+        allow read: if true;
+        allow write: if isAdmin() && isTourneyOpen(tournamentId);
+      }
+
+      // 당일 예외 처리 및 부수 정정 감사 로그 -> 운영자만 생성 (수정·삭제 불가)
+      match /exception_logs/{logId} {
+        allow read: if isStaff();
+        allow create: if isAdmin();
+        allow update, delete: if false;
+      }
+
+      // 개인전 부서별 독립 리그·토너먼트 진행 문서
+      match /ind_divisions/{structureId} {
+        allow read: if true;
+        allow create, delete: if isAdmin() && isTourneyOpen(tournamentId);
+        allow update: if isTourneyOpen(tournamentId) && (
+          isAdmin()
+          || isStaff()
+          || (
+            isSignedIn()
+            && allowsSelfScore(tournamentId)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'leagueSessions', 'tourneySessions', 'updatedAt', 'structureId', 'divisionName'
+            ])
+          )
+        );
+      }
+
+      // 단체전 예선 리그 매치 (셀프 입력자는 점수 필드만 갱신 가능, manualOverrides/formatId 변경 차단)
+      match /team_leagues/{structureId} {
+        allow read: if true;
+        allow create, delete: if isAdmin() && isTourneyOpen(tournamentId);
+        allow update: if isTourneyOpen(tournamentId) && (
+          isAdmin()
+          || isStaff()
+          || (
+            isSignedIn()
+            && allowsSelfScore(tournamentId)
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['manualOverrides', 'formatId'])
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'matchesMap', 'matchOrder', 'matches', 'updatedAt'
+            ])
+          )
+        );
+      }
+
+      // 경기 진행 테이블 현황판 (구조도·경기 매칭·자동 호출)
+      match /table_board/{docId} {
+        allow read: if true;
+        allow create, delete: if isAdmin() && isTourneyOpen(tournamentId);
+        allow update: if isTourneyOpen(tournamentId) && (
+          isAdmin()
+          || (
+            isStaff()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'floors', 'globalQueue', 'recentCalls', 'updatedAt', 'updatedBy'
+            ])
+          )
+          || (
+            isSignedIn()
+            && allowsSelfScore(tournamentId)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'floors', 'globalQueue', 'recentCalls', 'updatedAt', 'updatedBy'
+            ])
+          )
+        );
+      }
+
+      // 개인전 및 단체전 본선 브래킷 (locked / isLocked 양쪽 잠금 필드 모두 보호)
+      match /brackets/{bracketId} {
+        allow read: if true;
+        allow create, delete: if isAdmin() && isTourneyOpen(tournamentId);
+        allow update: if isTourneyOpen(tournamentId) && (
+          isAdmin()
+          || isStaff()
+          || (
+            isSignedIn()
+            && allowsSelfScore(tournamentId)
+            && request.resource.data.get('locked', false) == resource.data.get('locked', false)
+            && request.resource.data.get('isLocked', false) == resource.data.get('isLocked', false)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'rounds', 'roundsMap', 'updatedAt', 'division', 'sessionId', 'size', 'entryList', 'isCreated', 'isActive'
+            ])
+          )
+        );
+      }
+    }
+  }
+}

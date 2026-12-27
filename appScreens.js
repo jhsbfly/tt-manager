@@ -105,6 +105,10 @@ const MANUAL_SECTIONS_DATA = {
         {
           head: '마감 관리:',
           body: '운영자는 참가 신청 마감과 신청 조회·수정 마감을 각각 설정할 수 있습니다.'
+        },
+        {
+          head: '새 대회 알림함 · 원클릭 초대장 공유:',
+          body: '대회 개설 시 알림 범위(전체 지역/지정 동호회/알림 안 보냄)를 지정하고, 참가신청 직행 링크가 포함된 초대장을 단톡방·밴드에 1클릭으로 공유합니다.'
         }
       ]
     },
@@ -118,6 +122,10 @@ const MANUAL_SECTIONS_DATA = {
         {
           head: '전체 대회 공용 사용:',
           body: '한 번 등록한 동호회와 선수는 개설되는 모든 대회에서 공통으로 불러와 사용합니다.'
+        },
+        {
+          head: '사전 회원(선수) 등록 신청:',
+          body: '대회가 개설되기 전에도 메인 화면에서 미리 공용 선수 DB 회원 등록을 신청할 수 있으며, 운영자 승인 후 참가선수 로그인 및 모든 대회 간편 신청에 바로 활용됩니다.'
         },
         {
           head: '부수 자동 정렬:',
@@ -183,8 +191,12 @@ const MANUAL_SECTIONS_DATA = {
           body: '심판 기록지(A4 4분할 PDF), 단체전 오더지·공식 기록지, 대진표를 이미지·PDF·인쇄로 간편하게 출력합니다. (배정 탁구대 번호 자동 표시)'
         },
         {
-          head: '전체 현황 및 입상 결과:',
-          body: '전체 조 편성 현황과 부서별 1위·2위·공동 3위 최종 결과를 한눈에 확인하고 공유합니다.'
+          head: '전체 현황 · A4 상장 출력 · 입상 결과:',
+          body: '전체 조 편성 현황 공유·이미지 저장, 부서별 1위·2위·공동 3위 집계, A4 상장 일괄 출력(PDF/PNG) 및 입상자 본인 상장 저장을 지원합니다.'
+        },
+        {
+          head: '참가자 전용 [🎯 내 경기 홈]:',
+          body: '참가선수 PIN 로그인 즉시 내 참여 대회의 진행 상태, 배정 조, 호출 탁구대, 내 출전 경기 바로가기가 한눈에 표시됩니다.'
         }
       ]
     },
@@ -247,6 +259,10 @@ const MANUAL_SECTIONS_DATA = {
         {
           head: 'Deadline Control:',
           body: 'Operators can close registration and entry editing separately.'
+        },
+        {
+          head: 'New Tournament Alerts & Direct Invite Link:',
+          body: 'Set notice scope (All/Selected Clubs/Off) when creating a tournament and share a 1-click invite with a direct registration URL.'
         }
       ]
     },
@@ -260,6 +276,10 @@ const MANUAL_SECTIONS_DATA = {
         {
           head: 'Shared Across Events:',
           body: 'Clubs and players registered once can be reused in every tournament.'
+        },
+        {
+          head: 'Pre-Registration Membership:',
+          body: 'Players can apply for Global Player DB membership from the lobby even before any tournament opens; once approved, PIN login and quick registration work immediately.'
         },
         {
           head: 'Auto Division Sort:',
@@ -325,8 +345,12 @@ const MANUAL_SECTIONS_DATA = {
           body: 'Export 4-up A4 referee PDFs, team order/score sheets, and brackets with assigned table numbers.'
         },
         {
-          head: 'Overview & Podium Results:',
-          body: 'View all finalized groups and share 1st, 2nd, and joint 3rd place results.'
+          head: 'Overview, A4 Certificates & Podium:',
+          body: 'Share draws as text/image, export A4 award certificates (PDF/PNG), and let medalists download their own certificates.'
+        },
+        {
+          head: 'Participant [🎯 My Matches] Hub:',
+          body: 'After PIN login, jump directly to your active tournament status, assigned group, live table call badge, and 1-tap match score entry.'
         }
       ]
     },
@@ -676,6 +700,8 @@ export function PlayerManagerScreen(props) {
   const setGlobalClubs = props.setGlobalClubs ?? props.onUpdateClubs ?? tourneyCtx.setGlobalClubs;
   const onRenameGlobalPlayer = props.onRenameGlobalPlayer ?? tourneyCtx.onRenameGlobalPlayer;
   const onBack = props.onBack ?? props.goBack;
+  const pendingMemberCount = Number(props.pendingMemberCount || 0);
+  const onOpenMemberApprovals = props.onOpenMemberApprovals || null;
 
   // 기존 선수 데이터 정규화 ({ name, club, teamName, detailRating, note })
   const normalizedPlayers = useMemo(() => {
@@ -1578,6 +1604,57 @@ export function PlayerManagerScreen(props) {
             );
           })}
         </ScrollView>
+
+        {/* 운영자 전용: 공용 회원(선수) 가입 승인 대기 바로가기 배너 */}
+        {canManage && onOpenMemberApprovals && (
+          <TouchableOpacity
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              backgroundColor: pendingMemberCount > 0 ? '#FFFBEB' : '#F8FAFC',
+              borderWidth: 1,
+              borderColor: pendingMemberCount > 0 ? '#F59E0B' : '#CBD5E1',
+              borderRadius: 12,
+              paddingVertical: 10,
+              paddingHorizontal: 14,
+              marginBottom: 12,
+              gap: 8
+            }}
+            onPress={onOpenMemberApprovals}
+          >
+            <View style={{ flex: 1 }}>
+              <Text
+                style={{
+                  fontSize: 13.5,
+                  fontWeight: '800',
+                  color: pendingMemberCount > 0 ? '#B45309' : '#334155'
+                }}
+              >
+                {pendingMemberCount > 0
+                  ? `⏳ 공용 회원(선수) 가입 승인 대기 ${pendingMemberCount}명`
+                  : '✍️ 공용 회원(선수) 사전 등록 신청 · 승인 관리'}
+              </Text>
+              <Text style={{ fontSize: 11.5, color: '#64748B', marginTop: 2 }}>
+                {pendingMemberCount > 0
+                  ? '승인하면 공용 선수 DB에 즉시 등록되어 모든 대회 신청·PIN 로그인이 가능합니다.'
+                  : '메인 화면의 회원 등록 신청 내역을 확인하고 승인·관리합니다.'}
+              </Text>
+            </View>
+            <View
+              style={{
+                backgroundColor: pendingMemberCount > 0 ? '#D97706' : '#2563EB',
+                paddingHorizontal: 11,
+                paddingVertical: 6,
+                borderRadius: 8
+              }}
+            >
+              <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '800' }}>
+                {pendingMemberCount > 0 ? '승인하러 가기 →' : '열기 →'}
+              </Text>
+            </View>
+          </TouchableOpacity>
+        )}
 
         {/* 운영자 전용 상단 액션 바: [+ 새 선수 등록] + [일괄 추가] + [선택 삭제] */}
         {canManage && (
