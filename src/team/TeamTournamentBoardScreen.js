@@ -30,6 +30,8 @@ import {
 } from '../../appUtils';
 import {
   TEAM_MATCH_FORMATS,
+  TEAM_SCORING_MODES,
+  resolveTeamFormatMeta,
   getShortGradeText,
   generateTeamLeagueMatches,
   generateTeamKnockoutBracket,
@@ -113,6 +115,23 @@ const reconcileTeamLeagueMatches = (existingMatches = [], groups = [], structure
       const latestAName = teamMapById[prev.teamAId]?.teamName || fresh.teamAName;
       const latestBName = teamMapById[prev.teamBId]?.teamName || fresh.teamBName;
       // 핵심 수정(3차 2-4): 기존 matchId(_WALKIN 포함)는 테이블 배정 matchKey 보존을 위해 절대 변경하지 않음
+      const hasAnyEntered = (prev.subMatches || []).some(
+        (s) => Number(s.setScoreA || 0) > 0 || Number(s.setScoreB || 0) > 0 || Boolean(s.winner)
+      );
+      if (
+        !hasAnyEntered &&
+        !prev.isWalkover &&
+        !prev.isVoid &&
+        resolveTeamFormatMeta(prev).signature !== resolveTeamFormatMeta(fresh).signature
+      ) {
+        missingOrRenamed = true;
+        return {
+          ...fresh,
+          matchId: prev.matchId,
+          teamAName: latestAName,
+          teamBName: latestBName,
+        };
+      }
       if (prev.teamAName !== latestAName || prev.teamBName !== latestBName) {
         missingOrRenamed = true;
         return { ...prev, teamAName: latestAName, teamBName: latestBName };
@@ -176,7 +195,7 @@ export default function TeamTournamentBoardScreen({
   // 기본 부서 메타 상수 (하위 useMemo·본선 문서 ID 계산보다 먼저 선언하여 TDZ 오류 방지)
   const structureId = structure?.structureId;
   const formatId = structure?.teamConfig?.formatId || 'BO3_SSS';
-  const formatMeta = TEAM_MATCH_FORMATS[formatId] || TEAM_MATCH_FORMATS.BO3_SSS;
+  const formatMeta = resolveTeamFormatMeta(structure?.teamConfig || { formatId });
   const advancePerGroup = structure?.advancePerGroup || 2;
   const autoLockMinutes =
     tournament?.autoLockMinutes ??
@@ -237,6 +256,7 @@ export default function TeamTournamentBoardScreen({
   const setPinSession = setExternalPinSession || setLocalPinSession;
 
   const [modalTarget, setModalTarget] = useState(null);
+  const consumedFocusModalTsRef = useRef(0);
   const teamBracketCaptureRef = useRef(null);
   const teamLeagueCaptureRef = useRef(null);
   const [showPinModal, setShowPinModal] = useState(false);
@@ -535,20 +555,10 @@ export default function TeamTournamentBoardScreen({
       const groupMatches = leagueMatches.filter((m) => m.groupId === group.groupId);
       const { ranked: baseRanked, tieGroups } = buildStandingsTieBreakReport(
         group.entries || [],
-        groupMatches
+        groupMatches,
+        structure?.teamConfig || null
       );
-      let ranked = baseRanked;
-
-      const overrideOrder = manualOverrides[group.groupId];
-      if (overrideOrder && overrideOrder.length === ranked.length) {
-        ranked = overrideOrder
-          .map((tid, idx) => {
-            const found = ranked.find((r) => r.teamId === tid);
-            return found ? { ...found, rank: idx + 1 } : null;
-          })
-          .filter(Boolean);
-      }
-      result[group.groupId] = ranked;
+      result[group.groupId] = baseRanked;
       reports[group.groupId] = tieGroups || [];
     });
     return { standingsByGroup: result, tieReportsByGroup: reports };
@@ -615,6 +625,40 @@ export default function TeamTournamentBoardScreen({
     }
   };
 
+  // v15.0 참가자 '내 경기 홈'에서 특정 경기를 클릭해 진입 시 바로 해당 경기 점수 입력 모달 오픈
+  useEffect(() => {
+    if (!initialFocus?.ts || !initialFocus?.openScoreModal) return;
+    if (consumedFocusModalTsRef.current === initialFocus.ts) return;
+    if (initialFocus.structureId && initialFocus.structureId !== structureId) return;
+
+    if (initialFocus.stage === 'league' && initialFocus.matchId && leagueMatches.length > 0) {
+      const target = leagueMatches.find((m) => m.matchId === initialFocus.matchId);
+      if (target) {
+        consumedFocusModalTsRef.current = initialFocus.ts;
+        const gObj = groups.find((g) => g.groupId === target.groupId);
+        handleOpenMatchModal('league', target, null, null, gObj ? getGroupDisplayName(gObj) : '예선 리그');
+      }
+    } else if (
+      (initialFocus.stage === 'tournament' || initialFocus.stage === 'knockout') &&
+      bracketRounds.length > 0
+    ) {
+      const rIdx = Number(initialFocus.roundIdx);
+      const mIdx = Number(initialFocus.matchIdx);
+      const rnd = bracketRounds[rIdx];
+      const target = rnd?.matches?.[mIdx];
+      if (target && !target.isBye && target.teamAId && target.teamBId) {
+        consumedFocusModalTsRef.current = initialFocus.ts;
+        handleOpenMatchModal(
+          'knockout',
+          target,
+          rIdx,
+          mIdx,
+          `${activeKoPreset.name} · ${rnd.roundName || ''}`
+        );
+      }
+    }
+  }, [initialFocus, structureId, leagueMatches, bracketRounds, groups, activeKoPreset?.name]);
+
   const handleOpenMatchModal = (mode, match, roundIdx = null, matchIdx = null, roundLabel = '예선 리그') => {
     const perm = canEditTeamMatch({
       scope: userScope,
@@ -649,9 +693,9 @@ export default function TeamTournamentBoardScreen({
     );
   };
 
-  // 동시 입력 덮어쓰기 방지 + 5분 자동 잠금 트랜잭션 이중 검증 저장
-  const handleSaveMatch = async (savedMatch) => {
-    if (!modalTarget) return;
+  // v15.0 동시 입력 방지 + 세부 경기별 독립 잠금/병합 저장 + 즉시 화면·순위 반영
+  const handleSaveMatch = async (savedMatch, saveOpts = {}) => {
+    if (!modalTarget) return null;
 
     const perm = canEditTeamMatch({
       scope: userScope,
@@ -663,8 +707,9 @@ export default function TeamTournamentBoardScreen({
       throw new Error(perm.reason);
     }
 
+    let committedMatch = savedMatch;
     if (modalTarget.mode === 'league') {
-      await saveLeagueMatchWithTransaction({
+      committedMatch = await saveLeagueMatchWithTransaction({
         db,
         tournamentId,
         structureId,
@@ -672,9 +717,20 @@ export default function TeamTournamentBoardScreen({
         nextMatch: savedMatch,
         scope: userScope,
         autoLockMinutes,
+        targetSubOrder: saveOpts?.targetSubOrder ?? null,
+        lockSubOrder: saveOpts?.lockSubOrder ?? null,
+        lockEntireMatch: Boolean(saveOpts?.lockEntireMatch),
+        stopOnDecided: saveOpts?.stopOnDecided ?? (structure?.teamConfig?.stopOnDecided !== false),
       });
+      if (committedMatch) {
+        setLeagueMatches((prev) =>
+          prev.map((m) => (m.matchId === committedMatch.matchId ? committedMatch : m))
+        );
+        setModalTarget((prev) => (prev ? { ...prev, match: committedMatch } : null));
+        setLastSyncedAt(Date.now());
+      }
     } else if (modalTarget.mode === 'knockout') {
-      await saveKnockoutMatchWithTransaction({
+      const res = await saveKnockoutMatchWithTransaction({
         db,
         tournamentId,
         structureId,
@@ -685,32 +741,56 @@ export default function TeamTournamentBoardScreen({
         scope: userScope,
         autoLockMinutes,
         formatId: activeKoFormatId,
+        targetSubOrder: saveOpts?.targetSubOrder ?? null,
+        lockSubOrder: saveOpts?.lockSubOrder ?? null,
+        lockEntireMatch: Boolean(saveOpts?.lockEntireMatch),
+        stopOnDecided: saveOpts?.stopOnDecided ?? (structure?.teamConfig?.stopOnDecided !== false),
       });
+      if (res?.finalMatch) {
+        committedMatch = res.finalMatch;
+        setModalTarget((prev) => (prev ? { ...prev, match: res.finalMatch } : null));
+      }
+      if (Array.isArray(res?.nextRounds)) {
+        setTeamBracketsByDocId((prev) => ({
+          ...prev,
+          [activeBracketDocId]: {
+            ...(prev[activeBracketDocId] || {}),
+            rounds: res.nextRounds,
+          },
+        }));
+        setLastSyncedAt(Date.now());
+      }
     }
+
     if (
-      (savedMatch?.status === 'finished' || Boolean(savedMatch?.winnerTeamId)) &&
+      (committedMatch?.status === 'finished' || Boolean(committedMatch?.winnerTeamId)) &&
       (tournament?.enableTableBoard || tournament?.details?.enableTableBoard)
     ) {
       const mk =
         modalTarget.mode === 'league'
-          ? makeTeamLeagueMatchKey(structureId, savedMatch.matchId)
+          ? makeTeamLeagueMatchKey(structureId, committedMatch.matchId)
           : makeTeamKnockoutMatchKey(activeBracketDocId || structureId, modalTarget.roundIdx, modalTarget.matchIdx);
-      const winName = savedMatch?.winnerTeamId
-        ? savedMatch.winnerTeamId === savedMatch.teamAId
-          ? savedMatch.teamAName
-          : savedMatch.teamBName
+      const winName = committedMatch?.winnerTeamId
+        ? committedMatch.winnerTeamId === committedMatch.teamAId
+          ? committedMatch.teamAName
+          : committedMatch.teamBName
         : '';
       notifyTableBoardMatchFinished({
         db,
         tournamentId,
         matchKey: mk,
-        scoreA: String(savedMatch.teamScoreA ?? 0),
-        scoreB: String(savedMatch.teamScoreB ?? 0),
+        scoreA: String(committedMatch.teamScoreA ?? 0),
+        scoreB: String(committedMatch.teamScoreB ?? 0),
         winnerLabel: winName,
         actorName: userScope?.displayName || '시스템',
       }).catch(() => {});
     }
-    showToast('✓ 경기 점수가 안전하게 저장되었습니다.');
+    showToast(
+      saveOpts?.lockSubOrder || saveOpts?.lockEntireMatch
+        ? '🔒 점수가 저장 및 확정 잠금되었습니다.'
+        : '✓ 경기 점수가 저장되고 순위에 즉시 반영되었습니다.'
+    );
+    return committedMatch;
   };
 
   // 현재 선택된 본선 부서의 knockoutPresets 변경 사항을 tournament.matchStructures에 영속 저장
@@ -912,9 +992,21 @@ export default function TeamTournamentBoardScreen({
     const executeCreate = async () => {
       try {
         const targetFormatId = activeKoPreset.formatId || formatId;
+        const isPresetOverride = Boolean(
+          activeKoPreset.formatId &&
+            activeKoPreset.formatId !== 'CUSTOM' &&
+            activeKoPreset.formatId !== structure?.teamConfig?.formatId &&
+            TEAM_MATCH_FORMATS[activeKoPreset.formatId]
+        );
         const customStructure = {
           ...structure,
-          teamConfig: { ...(structure?.teamConfig || {}), formatId: targetFormatId },
+          teamConfig: {
+            ...(structure?.teamConfig || {}),
+            formatId: targetFormatId,
+            customSlots: isPresetOverride
+              ? [...TEAM_MATCH_FORMATS[activeKoPreset.formatId].slots]
+              : structure?.teamConfig?.customSlots || null,
+          },
         };
         const rounds = generateTeamKnockoutBracket(advancingTeams, customStructure);
         const payload = {
@@ -1502,7 +1594,13 @@ export default function TeamTournamentBoardScreen({
         >
           <View ref={teamLeagueCaptureRef} collapsable={false} style={{ backgroundColor: '#F5F7FA' }}>
           {visibleLeagueGroups.map((group) => {
-            const groupMatches = leagueMatches.filter((m) => m.groupId === group.groupId);
+            const rawGroupMatches = leagueMatches.filter((m) => m.groupId === group.groupId);
+            const groupMatches = [...rawGroupMatches].sort((a, b) => {
+              const aDone = a.status === 'finished' || a.isVoid ? 1 : 0;
+              const bDone = b.status === 'finished' || b.isVoid ? 1 : 0;
+              if (aDone !== bDone) return aDone - bDone;
+              return 0;
+            });
             const standings = standingsByGroup[group.groupId] || [];
             const isMyPinGroup =
               userScope.role === ROLES.PIN_PLAYER &&
@@ -1526,6 +1624,18 @@ export default function TeamTournamentBoardScreen({
                     )}
                   </View>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <TouchableOpacity
+                      disabled={refreshing}
+                      style={styles.standingsRefreshBtn}
+                      onPress={async () => {
+                        await fetchCurrentTabOnce();
+                        showToast('✓ 최신 점수와 순위가 반영되었습니다.');
+                      }}
+                    >
+                      <Text style={styles.standingsRefreshTxt}>
+                        {refreshing ? '갱신 중...' : '🔄 순위 새로고침'}
+                      </Text>
+                    </TouchableOpacity>
                     {(tieReportsByGroup[group.groupId] || []).length > 0 && (
                       <TouchableOpacity
                         style={{
@@ -1555,6 +1665,13 @@ export default function TeamTournamentBoardScreen({
                       >
                         <Text style={styles.groupPrintTxt}>이 조 인쇄</Text>
                       </TouchableOpacity>
+                    )}
+                    {formatMeta.scoringMode === TEAM_SCORING_MODES.POINTS && (
+                      <View style={styles.pointsModeBadge}>
+                        <Text style={styles.pointsModeBadgeTxt}>
+                          ⭐ 승점제 (단{formatMeta.singlesPoints}·복{formatMeta.doublesPoints})
+                        </Text>
+                      </View>
                     )}
                     <Text style={styles.groupMeta}>
                       {structure.stageMode === 'full_league'
@@ -1601,14 +1718,7 @@ export default function TeamTournamentBoardScreen({
                           ) : null}
                           {row.withdrawn ? ' (기권)' : ''}
                         </Text>
-                        {userScope.canManageExceptions && idx > 0 && !row.withdrawn && (
-                          <TouchableOpacity
-                            style={styles.upBtn}
-                            onPress={() => handleMoveRankUp(group.groupId, idx)}
-                          >
-                            <Text style={styles.upBtnText}>▲</Text>
-                          </TouchableOpacity>
-                        )}
+
                       </View>
                       <Text style={[styles.td, { width: 42 }]}>
                         {row.wins}-{row.losses}
@@ -2854,4 +2964,8 @@ const styles = StyleSheet.create({
   koFmtChipTxt: { fontSize: 12, fontWeight: '600', color: '#475569' },
   koPreviewChip: { backgroundColor: '#EFF6FF', borderWidth: 1, borderColor: '#BFDBFE', borderRadius: 999, paddingHorizontal: 10, paddingVertical: 5 },
   koPreviewChipTxt: { fontSize: 12, fontWeight: '700', color: '#1E3A8A' },
+  standingsRefreshBtn: { backgroundColor: '#EFF6FF', borderWidth: 1, borderColor: '#60A5FA', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 4 },
+  standingsRefreshTxt: { fontSize: 11, fontWeight: '800', color: '#1D4ED8' },
+  pointsModeBadge: { backgroundColor: '#F0FDFA', borderWidth: 1, borderColor: '#5EEAD4', borderRadius: 6, paddingHorizontal: 7, paddingVertical: 3 },
+  pointsModeBadgeTxt: { fontSize: 10.5, fontWeight: '800', color: '#0F766E' },
 });
